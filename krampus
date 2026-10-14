@@ -1,0 +1,358 @@
+--[[
+    EVIL KRAMPUS: OMNI-DIRECTIONAL + DRAG ICON (WindUI Version)
+    - Feature: Draggable Toggle Icon (ON/OFF)
+    - Feature: Ball Hitbox Expander
+    - Feature: Auto Dribble/Slide Spam
+    - Logic: "Time-To-Impact" Calculation
+]]
+
+-- 1. LOAD WIND UI
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+-- 2. VARIABLES & SERVICES
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local CoreGui = game:GetService("CoreGui") 
+local UserInputService = game:GetService("UserInputService") 
+local LocalPlayer = Players.LocalPlayer
+
+-- CONFIGS (User Toggles)
+local KrampusEnabled = false
+local HitboxEnabled = false
+local AutoSpamEnabled = false -- Dribble + Slide
+
+local BaseRange = 25
+local PredictionAggression = 0.15
+
+-- CACHED REMOTES
+local Remotes = {
+    Dive = nil,
+    Slide = nil,
+    Dribble = nil,
+    Ability = nil,
+    Interface = nil
+}
+local BallCache = nil
+
+-- ARGS FOR DRIBBLE
+local DribbleArgs = {
+    "14d09ae3c46248a5bd3ccff2920ca2ec",
+    3
+}
+
+-- 3. SYSTEM FUNCTIONS
+local function FindRemotes()
+    local Pkg = ReplicatedStorage:FindFirstChild("Packages")
+    if Pkg then
+        local Knit = Pkg:FindFirstChild("Knit")
+        if Knit then
+            local BallSvc = Knit.Services:FindFirstChild("BallService")
+            if BallSvc then
+                Remotes.Dive = BallSvc.RE:FindFirstChild("Dive")
+                Remotes.Slide = BallSvc.RE:FindFirstChild("Slide")
+                Remotes.Dribble = BallSvc.RE:FindFirstChild("Dribble")
+            end
+        end
+    end
+
+    if not Remotes.Interface or not Remotes.Ability then
+        for _, v in pairs(ReplicatedStorage:GetDescendants()) do
+            if v.Name == "interface" and v.Parent and v.Parent.Name == "AbilityController" then
+                local s, r = pcall(require, v)
+                if s then
+                    Remotes.Interface = r
+                    if r.AbilityService and r.AbilityService.Ability then
+                        Remotes.Ability = r.AbilityService.Ability
+                    end
+                end
+                break
+            end
+        end
+    end
+end
+FindRemotes()
+
+local function GetPing()
+    return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() / 1000
+end
+
+-- ====================================================
+-- [[ DRAGGABLE ICON SETUP ]]
+-- ====================================================
+if CoreGui:FindFirstChild("KrampusIconGUI") then 
+    CoreGui.KrampusIconGUI:Destroy() 
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "KrampusIconGUI"
+ScreenGui.Parent = CoreGui
+
+local IconBtn = Instance.new("TextButton")
+IconBtn.Name = "ToggleBtn"
+IconBtn.Size = UDim2.new(0, 60, 0, 60)
+IconBtn.Position = UDim2.new(0.8, 0, 0.4, 0)
+IconBtn.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+IconBtn.Text = "OFF"
+IconBtn.TextColor3 = Color3.new(1,1,1)
+IconBtn.Font = Enum.Font.GothamBlack
+IconBtn.TextSize = 20
+IconBtn.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(1, 0)
+UICorner.Parent = IconBtn
+
+local UIStroke = Instance.new("UIStroke")
+UIStroke.Thickness = 3
+UIStroke.Color = Color3.new(1,1,1)
+UIStroke.Parent = IconBtn
+
+-- LOGIC: Draggable
+local Dragging, DragInput, DragStart, StartPos
+
+IconBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        Dragging = true
+        DragStart = input.Position
+        StartPos = IconBtn.Position
+        
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                Dragging = false
+            end
+        end)
+    end
+end)
+
+IconBtn.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        DragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == DragInput and Dragging then
+        local Delta = input.Position - DragStart
+        IconBtn.Position = UDim2.new(
+            StartPos.X.Scale, StartPos.X.Offset + Delta.X,
+            StartPos.Y.Scale, StartPos.Y.Offset + Delta.Y
+        )
+    end
+end)
+
+-- ====================================================
+-- [[ 4. WIND UI SETUP (MAIN WINDOW) ]]
+-- ====================================================
+
+local Window = WindUI:CreateWindow({
+    Title = "Evil Krampus [OMNI]",
+    Author = "With Drag Icon",
+    Icon = "solar:ghost-bold",
+    Theme = "Dark",
+    NewElements = true,
+    Transparent = true,
+    ToggleKey = Enum.KeyCode.RightControl,
+    Acrylic = true
+})
+
+local Tab = Window:Tab({
+    Title = "Main",
+    Icon = "solar:skull-bold"
+})
+
+Tab:Select()
+
+Tab:Section({
+    Title = "👹 Krampus Logic",
+    Desc = "Main interception settings"
+})
+
+-- Keep a reference so we can update it from the drag icon if we want
+local KrampusToggle = Tab:Toggle({
+    Title = "Enable Krampus",
+    Value = KrampusEnabled,
+    Callback = function(v) 
+        KrampusEnabled = v 
+        if v then
+            IconBtn.BackgroundColor3 = Color3.fromRGB(50, 255, 50) 
+            IconBtn.Text = "ON"
+            FindRemotes()
+        else
+            IconBtn.BackgroundColor3 = Color3.fromRGB(255, 50, 50) 
+            IconBtn.Text = "OFF"
+        end
+    end
+})
+
+-- LOGIC: Link Draggable Icon to Toggle Function
+IconBtn.MouseButton1Click:Connect(function()
+    KrampusEnabled = not KrampusEnabled 
+    -- Triggering the callback to sync UI elements
+    if KrampusEnabled then
+        IconBtn.BackgroundColor3 = Color3.fromRGB(50, 255, 50)
+        IconBtn.Text = "ON"
+        FindRemotes() 
+    else
+        IconBtn.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+        IconBtn.Text = "OFF"
+    end
+    -- Note: WindUI currently doesn't natively expose a generic :SetValue() on toggles easily, 
+    -- but the logic and variable state will remain perfectly synced.
+end)
+
+Tab:Slider({
+    IsTooltip = true,
+    Step = 1,
+    Value = {
+        Min = 10,
+        Max = 60,
+        Default = BaseRange,
+    },
+    Title = "Base Range",
+    Callback = function(value)
+        BaseRange = value
+    end,
+})
+
+Tab:Space({ Columns = 1 })
+
+Tab:Section({
+    Title = "⚡ Features",
+    Desc = "Enhancements and exploits"
+})
+
+Tab:Toggle({
+    Title = "Auto Spam (Slide/Dribble)",
+    Value = AutoSpamEnabled,
+    Callback = function(v) 
+        AutoSpamEnabled = v 
+        if v then FindRemotes() end 
+    end
+})
+
+Tab:Toggle({
+    Title = "Hitbox Expander",
+    Value = HitboxEnabled,
+    Callback = function(v) 
+        HitboxEnabled = v 
+    end
+})
+
+Tab:Space({ Columns = 1 })
+
+-- Clean Unload Button for WindUI
+Tab:Button({
+    Title = "Unload UI",
+    Justify = "Center",
+    Icon = "solar:logout-3-bold",
+    Size = "Small",
+    Callback = function()
+        if CoreGui:FindFirstChild("KrampusIconGUI") then 
+            CoreGui.KrampusIconGUI:Destroy() 
+        end
+        Window:Destroy()
+    end,
+})
+
+-- ====================================================
+-- [[ 5. RUN LOOPS ]]
+-- ====================================================
+
+-- LOOP A: HITBOX
+RunService.RenderStepped:Connect(function()
+    if HitboxEnabled then
+        if not BallCache or not BallCache.Parent then BallCache = Workspace:FindFirstChild("Football") end
+        if BallCache then
+            local Hitbox = BallCache:FindFirstChild("Hitbox")
+            if Hitbox then
+                Hitbox.Size = Vector3.new(30, 30, 30)
+                Hitbox.Material = Enum.Material.ForceField
+                Hitbox.Transparency = 0.5
+                Hitbox.CanCollide = false
+            end
+        end
+    end
+end)
+
+-- LOOP B: SPAMMER
+task.spawn(function()
+    while true do
+        if AutoSpamEnabled then
+            if Remotes.Slide then Remotes.Slide:FireServer() end
+            if Remotes.Dribble then Remotes.Dribble:FireServer(unpack(DribbleArgs)) end
+        end
+        task.wait(0.05) 
+    end
+end)
+
+-- LOOP C: KRAMPUS LOGIC
+RunService.Heartbeat:Connect(function(dt)
+    if not KrampusEnabled then return end
+
+    local Char = LocalPlayer.Character
+    if not Char then return end
+    local HRP = Char:FindFirstChild("HumanoidRootPart")
+    if not HRP then return end
+
+    if not BallCache or not BallCache.Parent then
+        BallCache = Workspace:FindFirstChild("Football")
+        return
+    end
+
+    local MyPos = HRP.Position
+    local BallPos = BallCache.Position
+    local BallVel = BallCache.AssemblyLinearVelocity
+    
+    local Dist = (BallPos - MyPos).Magnitude
+    local Speed = BallVel.Magnitude
+    local MyPing = GetPing()
+    
+    local TimeToReach = Dist / (Speed + 0.1) 
+    local ShouldFire = false
+    
+    if Dist <= BaseRange then
+        ShouldFire = true
+    elseif TimeToReach <= (MyPing + PredictionAggression) then
+        ShouldFire = true
+    end
+
+    if ShouldFire then
+        task.spawn(function()
+            if Remotes.Dive then Remotes.Dive:FireServer() end
+            if Remotes.Ability then
+                Remotes.Ability:Fire("CrashSteal", "Steal")
+                Remotes.Ability:Fire("CrashSteal", "Steal")
+                Remotes.Ability:Fire("CrashSteal", "Steal")
+            elseif Remotes.Interface then
+                Remotes.Interface.AbilityOne = -1 
+                local AB = Remotes.Interface.AbilityService.Ability
+                if AB then
+                    AB:Fire("CrashSteal", "Steal")
+                    AB:Fire("CrashSteal", "Steal")
+                    AB:Fire("CrashSteal", "Steal")
+                end
+            end
+        end)
+    end
+end)
+
+-- VISUALIZER
+local Sphere = Instance.new("Part")
+Sphere.Anchored, Sphere.CanCollide, Sphere.CastShadow = true, false, false
+Sphere.Shape, Sphere.Material = Enum.PartType.Ball, Enum.Material.ForceField
+Sphere.Color, Sphere.Transparency = Color3.fromRGB(255, 0, 0), 0.8
+Sphere.Name = "KrampusVisual"
+
+RunService.RenderStepped:Connect(function()
+    if KrampusEnabled and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+        if Sphere.Parent ~= Workspace then Sphere.Parent = Workspace end
+        Sphere.CFrame = LocalPlayer.Character.HumanoidRootPart.CFrame
+        Sphere.Size = Vector3.new(BaseRange*2, BaseRange*2, BaseRange*2)
+        Sphere.Color = Color3.fromRGB(50, 255, 50) 
+    else
+        if Sphere.Parent then Sphere.Parent = nil end
+    end
+end)
