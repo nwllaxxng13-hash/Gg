@@ -1,0 +1,3642 @@
+-- ARK HUB · rebuilt on VantixUI (verified against VantixUI_Example.lua)
+-- Requires a Roblox executor. Optional APIs degrade gracefully:
+--   writefile/readfile/isfile/isfolder/makefolder/listfiles/delfile, decompile,
+--   hookmetamethod/getnamecallmethod or getrawmetatable/setreadonly, newcclosure,
+--   checkcaller, getcallingscript, getscripts, getloadedmodules, getnilinstances,
+--   saveinstance, setclipboard, gethui.
+-- Files go to ArkHub_service/. Configs use Vantix ConfigManager in ArkHub_service/Configs.
+
+local Players = game:GetService("Players")
+local Http = game:GetService("HttpService")
+local UIS = game:GetService("UserInputService")
+local RS = game:GetService("RunService")
+local TS = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+local Lighting = game:GetService("Lighting")
+local Teleport = game:GetService("TeleportService")
+local StatsService = game:GetService("Stats")
+
+if not Players.LocalPlayer then
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+end
+local LP = Players.LocalPlayer
+
+if getgenv and getgenv().__ARK_HUB_UNLOAD then
+    pcall(getgenv().__ARK_HUB_UNLOAD)
+end
+
+local Dead = false
+local Conns, Cleanups = {}, {}
+local function add(c) Conns[#Conns + 1] = c; return c end
+local function onUnload(f) Cleanups[#Cleanups + 1] = f end
+local compile = loadstring or load
+
+----------------------------------------------------------------
+-- utils
+----------------------------------------------------------------
+local U = {}
+function U.tween(obj, t, props, style, dir)
+    local ok, tw = pcall(function()
+        return TS:Create(obj, TweenInfo.new(t or 0.25, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
+    end)
+    if ok and tw then tw:Play() end
+    return ok and tw or nil
+end
+function U.guiParent()
+    local ok, h = pcall(function() return gethui and gethui() end)
+    if ok and h then return h end
+    return CoreGui
+end
+function U.clipboard(s) pcall(function() if setclipboard then setclipboard(tostring(s)) end end) end
+function U.folder(path)
+    local cur = ""
+    for part in tostring(path or ""):gsub("\\", "/"):gmatch("[^/]+") do
+        cur = cur == "" and part or cur .. "/" .. part
+        local exists = false
+        if type(isfolder) == "function" then pcall(function() exists = isfolder(cur) == true end) end
+        if not exists and type(makefolder) == "function" then pcall(makefolder, cur) end
+    end
+    if type(isfolder) == "function" then
+        local ok, r = pcall(isfolder, path)
+        return ok and r == true
+    end
+    return type(makefolder) == "function"
+end
+function U.write(path, data)
+    if type(writefile) == "function" then return pcall(writefile, path, data) end
+    return false, "nowrite"
+end
+function U.safe(name)
+    local s = tostring(name or "Object"):gsub("[<>:\"/\\|%?%*]", "_"):gsub("%c", "_")
+    if s == "" then s = "Object" end
+    return s
+end
+function U.request(url, timeout)
+    local body, done = nil, false
+    local req = (syn and syn.request) or request or http_request or (fluxus and fluxus.request) or (http and http.request)
+    task.spawn(function()
+        if req then
+            local ok, r = pcall(req, { Url = url, Method = "GET" })
+            if ok and type(r) == "table" then body = r.Body or r.body end
+        end
+        if not body then
+            local ok, r = pcall(function() return game:HttpGet(url) end)
+            if ok then body = r end
+        end
+        done = true
+    end)
+    local t0 = os.clock()
+    while not done and os.clock() - t0 < (timeout or 5) do task.wait(0.05) end
+    return body
+end
+function U.hrp()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+function U.hum()
+    local c = LP.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+function U.commas(n)
+    return tostring(math.floor(tonumber(n) or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+function U.fmtTime(s)
+    local n = math.floor(s)
+    return string.format("%02d:%02d:%02d", math.floor(n / 3600), math.floor(n / 60) % 60, n % 60)
+end
+
+local C = {
+    bg0 = Color3.fromRGB(13, 13, 13), bg1 = Color3.fromRGB(19, 19, 19),
+    bg2 = Color3.fromRGB(33, 33, 33), bg3 = Color3.fromRGB(43, 43, 43),
+    line = Color3.fromRGB(48, 48, 54),
+    text = Color3.fromRGB(222, 222, 228), dim = Color3.fromRGB(150, 150, 160),
+    faint = Color3.fromRGB(92, 92, 102),
+    accent = Color3.fromRGB(180, 78, 255),
+    good = Color3.fromRGB(70, 210, 120), warn = Color3.fromRGB(251, 191, 36),
+    bad = Color3.fromRGB(255, 95, 87),
+}
+
+----------------------------------------------------------------
+-- localization (hub messages + explorer; Vantix chrome stays EN)
+----------------------------------------------------------------
+local Lang = "EN"
+local STR = {
+    EN = {
+        loaded = "Loaded · Right Shift toggles the window", ready = "Ready",
+        err = "Error", done = "Done", copied = "Copied", confirm = "Click again",
+        deleted = "Deleted", cloned = "Cloned", tp = "Teleported", moved = "Moved",
+        anchored = "Anchored", unanchored = "Unanchored", col_on = "Collision on", col_off = "Collision off",
+        fired = "Fired", invoked = "Invoked", watch = "Watching", unwatch = "Stopped watching",
+        hl = "Highlighted", unhl = "Highlight removed", view = "Camera on object", unview = "Camera back",
+        replayed = "Replayed", blocked = "Ignored from now on", no_caller = "No calling script captured",
+        saved_to = "Saved: %s", save_fail = "Save failed: %s", no_data = "No data yet",
+        nowrite = "This executor has no writefile", nofolder = "Can't create folder %s", files = "Some files could not be written",
+        no_root = "No dump root selected", dumping = "Dumping...", dump_ok = "Dump complete", dump_fail = "Failed: %s",
+        dumping_all = "Dumping everything...", dump_all_ok = "Full dump complete",
+        map_dumping = "Dumping map...", map_saved = "Place saved: %s", map_none = "No map file was created: %s",
+        st_script = "Found %d · Readable %d · Unavailable %d", st_client = "Client %d · Readable %d · Unavailable %d",
+        found_remotes = "Found %d remotes",
+        ix_started = "Indexing scripts...", ix_busy = "Already indexing", ix_nodec = "This executor has no decompile",
+        ix_done = "Indexed %d scripts · %d failed", ix_need = "Build the index first", ix_empty = "Type something to search",
+        ix_nohit = "Nothing found for \"%s\"", ix_pick = "Pick a result first", ix_gone = "That script no longer exists",
+        ix_line = "line %d", ix_none = "No results",
+        nil_na = "This executor has no getnilinstances", nil_done = "Found %d hidden instances",
+        refreshed = "Refreshed", scanning = "Scanning...", nodes = "%s nodes", results = "%s results", watching = "watching %d",
+        dex_title = "ARK EXPLORER", search_ph = "Search name or class", none_sel = "Nothing selected",
+        no_attr = "No attributes on this object", no_src = "Select a script to read its source",
+        decompiling = "Decompiling...", src_none = "Source not available on this executor",
+        src_info = "%s lines · %s", src_cut = "%s more lines not shown, use Save File",
+        log_empty = "Watch an object or fire a remote to see events here",
+        set_fail = "Couldn't set: %s", pick_banner = "Click anything to select it · Esc to cancel",
+        spy_unavail = "Unavailable · this executor can't hook remotes",
+        rejoin_n = "Rejoining server...", hop_n = "Looking for another server...", hop_fail = "No other server found",
+        reset_n = "Character reset", join_copied = "Join script copied", lang_set = "Language: English",
+        cfg_saved = "Saved %s", no_last = "No outgoing call captured yet",
+        chip_all = "All", chip_parts = "Parts", chip_models = "Models", chip_scripts = "Scripts", chip_remotes = "Remotes", chip_gui = "GUI",
+        t_props = "Properties", t_attrs = "Attributes", t_src = "Source", t_log = "Log",
+        b_pick = "Pick", b_refresh = "Refresh", b_live = "Live", b_close = "X",
+        b_tp = "Teleport", b_bring = "Bring", b_view = "View", b_hl = "Highlight", b_anchor = "Anchor", b_collide = "Collision",
+        b_fire = "Fire", b_invoke = "Invoke", b_watch = "Watch", b_clone = "Clone", b_delete = "Delete", b_path = "Copy Path",
+        b_copy = "Copy", b_save = "Save File", b_clear = "Clear", args = "ARGS",
+    },
+    TH = {
+        loaded = "โหลดเสร็จ · Right Shift ซ่อน/แสดงหน้าต่าง", ready = "พร้อมใช้งาน",
+        err = "ผิดพลาด", done = "เสร็จแล้ว", copied = "คัดลอกแล้ว", confirm = "กดอีกครั้ง",
+        deleted = "ลบแล้ว", cloned = "โคลนแล้ว", tp = "วาร์ปแล้ว", moved = "ย้ายแล้ว",
+        anchored = "ตรึงแล้ว", unanchored = "ปลดตรึงแล้ว", col_on = "เปิดการชน", col_off = "ปิดการชน",
+        fired = "ยิงแล้ว", invoked = "เรียกแล้ว", watch = "กำลังเฝ้าดู", unwatch = "เลิกเฝ้าดู",
+        hl = "ไฮไลต์แล้ว", unhl = "ลบไฮไลต์แล้ว", view = "กล้องจับที่วัตถุ", unview = "กล้องกลับมาที่ตัวละคร",
+        replayed = "ยิงซ้ำแล้ว", blocked = "ข้ามรีโมทนี้แล้ว", no_caller = "ไม่พบสคริปต์ที่เรียก",
+        saved_to = "บันทึกแล้ว: %s", save_fail = "บันทึกไม่สำเร็จ: %s", no_data = "ยังไม่มีข้อมูล",
+        nowrite = "ตัวรันนี้ไม่มี writefile", nofolder = "สร้างโฟลเดอร์ %s ไม่ได้", files = "เขียนไฟล์ไม่ครบ",
+        no_root = "ยังไม่ได้เลือกส่วนที่จะดัมพ์", dumping = "กำลังดัมพ์...", dump_ok = "ดัมพ์สำเร็จ", dump_fail = "ไม่สำเร็จ: %s",
+        dumping_all = "กำลังดัมพ์ทั้งหมด...", dump_all_ok = "ดัมพ์ทั้งหมดสำเร็จ",
+        map_dumping = "กำลังดัมพ์แผนที่...", map_saved = "บันทึกเพลสแล้ว: %s", map_none = "ไม่มีไฟล์แผนที่ถูกสร้าง: %s",
+        st_script = "พบ %d · อ่านได้ %d · อ่านไม่ได้ %d", st_client = "ฝั่งผู้เล่น %d · อ่านได้ %d · อ่านไม่ได้ %d",
+        found_remotes = "พบรีโมท %d รายการ",
+        ix_started = "กำลังถอดรหัสสคริปต์...", ix_busy = "กำลังสร้างดัชนีอยู่", ix_nodec = "ตัวรันนี้ไม่มี decompile",
+        ix_done = "ถอดแล้ว %d สคริปต์ · ไม่สำเร็จ %d", ix_need = "สร้างดัชนีก่อน", ix_empty = "พิมพ์คำที่จะค้นก่อน",
+        ix_nohit = "ไม่เจอ \"%s\"", ix_pick = "เลือกผลก่อน", ix_gone = "สคริปต์นั้นไม่อยู่แล้ว",
+        ix_line = "บรรทัด %d", ix_none = "ไม่มีผล",
+        nil_na = "ตัวรันนี้ไม่มี getnilinstances", nil_done = "เจอวัตถุที่ซ่อน %d ชิ้น",
+        refreshed = "รีเฟรชแล้ว", scanning = "กำลังค้นหา...", nodes = "%s รายการ", results = "%s ผล", watching = "เฝ้าดู %d",
+        dex_title = "ARK EXPLORER", search_ph = "ค้นหาชื่อหรือคลาส", none_sel = "ยังไม่ได้เลือก",
+        no_attr = "วัตถุนี้ไม่มีแอตทริบิวต์", no_src = "เลือกสคริปต์เพื่ออ่านซอร์ส",
+        decompiling = "กำลังถอดรหัส...", src_none = "ตัวรันนี้อ่านซอร์สไม่ได้",
+        src_info = "%s บรรทัด · %s", src_cut = "ยังมีอีก %s บรรทัด ใช้บันทึกไฟล์เพื่อดูทั้งหมด",
+        log_empty = "เฝ้าดูวัตถุหรือยิงรีโมทเพื่อดูเหตุการณ์ที่นี่",
+        set_fail = "ตั้งค่าไม่ได้: %s", pick_banner = "คลิกวัตถุเพื่อเลือก · Esc ยกเลิก",
+        spy_unavail = "ใช้ไม่ได้ · ตัวรันนี้ดักรีโมทไม่ได้",
+        rejoin_n = "กำลังเข้าเซิร์ฟเวอร์ใหม่...", hop_n = "กำลังหาเซิร์ฟเวอร์อื่น...", hop_fail = "ไม่พบเซิร์ฟเวอร์อื่น",
+        reset_n = "รีเซ็ตตัวละครแล้ว", join_copied = "คัดลอกสคริปต์เข้าเซิร์ฟแล้ว", lang_set = "ภาษา: ไทย",
+        cfg_saved = "บันทึก %s แล้ว", no_last = "ยังไม่มีรีโมทขาออกที่บันทึกไว้",
+        chip_all = "ทั้งหมด", chip_parts = "พาร์ท", chip_models = "โมเดล", chip_scripts = "สคริปต์", chip_remotes = "รีโมท", chip_gui = "GUI",
+        t_props = "คุณสมบัติ", t_attrs = "แอตทริบิวต์", t_src = "ซอร์ส", t_log = "บันทึก",
+        b_pick = "เลือกในเกม", b_refresh = "รีเฟรช", b_live = "สด", b_close = "X",
+        b_tp = "วาร์ป", b_bring = "ดึงมาหา", b_view = "ดูวัตถุ", b_hl = "ไฮไลต์", b_anchor = "ตรึง", b_collide = "การชน",
+        b_fire = "ยิง", b_invoke = "เรียก", b_watch = "เฝ้าดู", b_clone = "โคลน", b_delete = "ลบ", b_path = "คัดลอกพาธ",
+        b_copy = "คัดลอก", b_save = "บันทึกไฟล์", b_clear = "ล้าง", args = "อาร์กิวเมนต์",
+    },
+}
+local function L(key, ...)
+    local s = STR[Lang][key] or STR.EN[key] or tostring(key)
+    if select("#", ...) > 0 then
+        local ok, r = pcall(string.format, s, ...)
+        if ok then return r end
+    end
+    return s
+end
+
+----------------------------------------------------------------
+-- player features
+----------------------------------------------------------------
+local S = {
+    Fly = false, FlySpeed = 60, WalkSpeed = 16, JumpPower = 50, InfJump = false,
+    Noclip = false, ClickTp = false, Fullbright = false, Fov = 70, AntiAFK = true,
+    Spawn = "Spawn Point", DexLive = true,
+}
+local P = { conns = {} }
+local noclipTouched = setmetatable({}, { __mode = "k" })
+local lightBackup = nil
+local lastDeathCFrame = nil
+
+local function stop(key)
+    local c = P.conns[key]
+    if c then pcall(function() c:Disconnect() end); P.conns[key] = nil end
+end
+
+function P.setFly(on)
+    stop("fly")
+    local root = U.hrp()
+    if root then
+        for _, ch in ipairs(root:GetChildren()) do
+            if ch.Name == "ArkFlyVel" or ch.Name == "ArkFlyGyro" then ch:Destroy() end
+        end
+    end
+    local hum = U.hum()
+    if not on then
+        if hum then pcall(function() hum.PlatformStand = false end) end
+        return
+    end
+    if not root then return end
+    local vel = Instance.new("BodyVelocity")
+    vel.Name = "ArkFlyVel"
+    vel.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    vel.Velocity = Vector3.zero
+    vel.Parent = root
+    local gyro = Instance.new("BodyGyro")
+    gyro.Name = "ArkFlyGyro"
+    gyro.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+    gyro.P = 10000
+    gyro.Parent = root
+    local smoothed = Vector3.zero
+    P.conns.fly = RS.RenderStepped:Connect(function(dt)
+        if not S.Fly or not vel.Parent then return end
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local dir = Vector3.zero
+        local kc = Enum.KeyCode
+        if UIS:IsKeyDown(kc.W) then dir += cam.CFrame.LookVector end
+        if UIS:IsKeyDown(kc.S) then dir -= cam.CFrame.LookVector end
+        if UIS:IsKeyDown(kc.A) then dir -= cam.CFrame.RightVector end
+        if UIS:IsKeyDown(kc.D) then dir += cam.CFrame.RightVector end
+        if UIS:IsKeyDown(kc.Space) then dir += Vector3.yAxis end
+        if UIS:IsKeyDown(kc.LeftShift) then dir -= Vector3.yAxis end
+        local target = dir.Magnitude > 0 and dir.Unit * (tonumber(S.FlySpeed) or 60) or Vector3.zero
+        smoothed = smoothed:Lerp(target, 1 - math.exp(-12 * dt))
+        vel.Velocity = smoothed
+        gyro.CFrame = cam.CFrame
+    end)
+end
+
+function P.setNoclip(on)
+    stop("noclip")
+    if on then
+        P.conns.noclip = RS.Stepped:Connect(function()
+            local c = LP.Character
+            if not c then return end
+            for _, d in ipairs(c:GetDescendants()) do
+                if d:IsA("BasePart") and d.CanCollide then
+                    d.CanCollide = false
+                    noclipTouched[d] = true
+                end
+            end
+        end)
+    else
+        for part in pairs(noclipTouched) do
+            pcall(function() if part.Parent then part.CanCollide = true end end)
+        end
+        noclipTouched = setmetatable({}, { __mode = "k" })
+    end
+end
+
+function P.setInfJump(on)
+    stop("infjump")
+    if not on then return end
+    P.conns.infjump = UIS.JumpRequest:Connect(function()
+        local h = U.hum()
+        if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+    end)
+end
+
+function P.setSpeed(v)
+    local h = U.hum()
+    if h then h.WalkSpeed = tonumber(v) or 16 end
+end
+
+function P.setJump(v)
+    local h = U.hum()
+    if h then
+        pcall(function() h.UseJumpPower = true end)
+        h.JumpPower = tonumber(v) or 50
+    end
+end
+
+function P.setClickTp(on)
+    stop("clicktp")
+    if not on then return end
+    local mouse = LP:GetMouse()
+    P.conns.clicktp = UIS.InputBegan:Connect(function(input, processed)
+        if processed or input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+        if not (UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)) then return end
+        local root = U.hrp()
+        if root and mouse.Hit then
+            root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 3, 0)) * root.CFrame.Rotation
+        end
+    end)
+end
+
+function P.setFullbright(on)
+    stop("bright")
+    if on then
+        if not lightBackup then
+            lightBackup = {
+                Brightness = Lighting.Brightness, ClockTime = Lighting.ClockTime,
+                FogEnd = Lighting.FogEnd, GlobalShadows = Lighting.GlobalShadows,
+                Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient,
+            }
+        end
+        local function apply()
+            Lighting.Brightness = 2
+            Lighting.ClockTime = 14
+            Lighting.FogEnd = 100000
+            Lighting.GlobalShadows = false
+            Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+            Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+        end
+        pcall(apply)
+        local acc = 0
+        P.conns.bright = RS.Heartbeat:Connect(function(dt)
+            acc += dt
+            if acc > 1 then acc = 0; pcall(apply) end
+        end)
+    elseif lightBackup then
+        pcall(function() for k, v in pairs(lightBackup) do Lighting[k] = v end end)
+        lightBackup = nil
+    end
+end
+
+function P.setFov(v)
+    stop("fov")
+    local n = tonumber(v) or 70
+    if n == 70 then
+        pcall(function() workspace.CurrentCamera.FieldOfView = 70 end)
+        return
+    end
+    P.conns.fov = RS.RenderStepped:Connect(function()
+        local cam = workspace.CurrentCamera
+        if cam and cam.FieldOfView ~= n then cam.FieldOfView = n end
+    end)
+end
+
+function P.setAntiAfk(on)
+    stop("afk")
+    if not on then return end
+    local VU = game:GetService("VirtualUser")
+    P.conns.afk = LP.Idled:Connect(function()
+        pcall(function()
+            VU:Button2Down(Vector2.zero, workspace.CurrentCamera.CFrame)
+            task.wait(1)
+            VU:Button2Up(Vector2.zero, workspace.CurrentCamera.CFrame)
+        end)
+    end)
+end
+
+function P.reset()
+    local h = U.hum()
+    if h then h.Health = 0 else pcall(function() LP:LoadCharacter() end) end
+end
+
+function P.rejoin()
+    if #Players:GetPlayers() <= 1 then
+        Teleport:Teleport(game.PlaceId, LP)
+    else
+        Teleport:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+    end
+end
+
+function P.serverHop()
+    local body = U.request("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100", 6)
+    local ok, data = pcall(function() return Http:JSONDecode(body) end)
+    if not ok or type(data) ~= "table" or type(data.data) ~= "table" then return false end
+    local ids = {}
+    for _, s in ipairs(data.data) do
+        if s.id ~= game.JobId and tonumber(s.playing) and tonumber(s.maxPlayers) and s.playing < s.maxPlayers then
+            ids[#ids + 1] = s.id
+        end
+    end
+    if #ids == 0 then return false end
+    Teleport:TeleportToPlaceInstance(game.PlaceId, ids[math.random(1, #ids)], LP)
+    return true
+end
+
+local function spawnTarget()
+    if S.Spawn == "Last Spot" and lastDeathCFrame then return lastDeathCFrame end
+    if S.Spawn == "Safe Zone" then
+        local fallback = nil
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("SpawnLocation") and d.Enabled then
+                fallback = d
+                if d.Neutral or (LP.Team and d.TeamColor == LP.TeamColor) then break end
+            end
+        end
+        if fallback then return fallback.CFrame + Vector3.new(0, 4, 0) end
+    end
+    return nil
+end
+
+local function watchCharacter(char)
+    local hum = char:WaitForChild("Humanoid", 10)
+    if not hum then return end
+    hum.Died:Connect(function()
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then lastDeathCFrame = root.CFrame end
+    end)
+end
+
+if LP.Character then task.spawn(watchCharacter, LP.Character) end
+add(LP.CharacterAdded:Connect(function(char)
+    task.spawn(watchCharacter, char)
+    local root = char:WaitForChild("HumanoidRootPart", 10)
+    task.wait(0.4)
+    local target = spawnTarget()
+    if root and target then pcall(function() root.CFrame = target end) end
+    if S.WalkSpeed ~= 16 then P.setSpeed(S.WalkSpeed) end
+    if S.JumpPower ~= 50 then P.setJump(S.JumpPower) end
+    if S.Noclip then P.setNoclip(true) end
+    if S.Fly then P.setFly(true) end
+end))
+
+local function applyAll()
+    if S.WalkSpeed ~= 16 then P.setSpeed(S.WalkSpeed) end
+    if S.JumpPower ~= 50 then P.setJump(S.JumpPower) end
+    if S.Noclip then P.setNoclip(true) end
+    if S.Fly then P.setFly(true) end
+    if S.InfJump then P.setInfJump(true) end
+    if S.ClickTp then P.setClickTp(true) end
+    if S.Fullbright then P.setFullbright(true) end
+    if S.Fov ~= 70 then P.setFov(S.Fov) end
+    P.setAntiAfk(S.AntiAFK)
+end
+
+onUnload(function()
+    P.setFly(false); P.setNoclip(false); P.setFullbright(false); P.setFov(70)
+    P.setInfJump(false); P.setClickTp(false); P.setAntiAfk(false)
+end)
+
+----------------------------------------------------------------
+-- serialization
+----------------------------------------------------------------
+local pathCache = { [true] = setmetatable({}, { __mode = "k" }), [false] = setmetatable({}, { __mode = "k" }) }
+local function pathOf(inst, findOnly)
+    local find = findOnly == true
+    local cache = pathCache[find]
+    if cache[inst] then return cache[inst] end
+    local top = inst
+    while top and top.Parent ~= game do top = top.Parent end
+    local s
+    if not top then
+        s = "game:FindFirstChild(" .. string.format("%q", inst.Name) .. ", true)"
+    else
+        local parts = {}
+        local p = inst
+        while p and p ~= top do table.insert(parts, 1, p.Name); p = p.Parent end
+        s = "game:GetService(" .. string.format("%q", top.ClassName) .. ")"
+        for _, name in ipairs(parts) do
+            s ..= (find and ":FindFirstChild(" or ":WaitForChild(") .. string.format("%q", name) .. ")"
+        end
+    end
+    cache[inst] = s
+    return s
+end
+
+local function valLua(v, depth)
+    local d = depth or 0
+    if d > 3 then return '"..."' end
+    local t = typeof(v)
+    if t == "nil" then return "nil" end
+    if t == "boolean" then return tostring(v) end
+    if t == "number" then
+        if v ~= v then return "0/0" end
+        if v == math.huge then return "math.huge" end
+        if v == -math.huge then return "-math.huge" end
+        return tostring(v)
+    end
+    if t == "string" then return string.format("%q", v) end
+    if t == "Instance" then return pathOf(v, false) end
+    if t == "Vector3" then return string.format("Vector3.new(%s, %s, %s)", v.X, v.Y, v.Z) end
+    if t == "Vector2" then return string.format("Vector2.new(%s, %s)", v.X, v.Y) end
+    if t == "UDim2" then return string.format("UDim2.new(%s, %s, %s, %s)", v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset) end
+    if t == "CFrame" then return "CFrame.new(" .. table.concat({ v:GetComponents() }, ", ") .. ")" end
+    if t == "Color3" then
+        return string.format("Color3.fromRGB(%d, %d, %d)", math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
+    end
+    if t == "EnumItem" then return tostring(v) end
+    if t ~= "table" then return string.format("%q", tostring(v)) end
+    local out = {}
+    for k, val in pairs(v) do
+        out[#out + 1] = "[" .. valLua(k, d + 1) .. "] = " .. valLua(val, d + 1)
+    end
+    return "{" .. table.concat(out, ", ") .. "}"
+end
+
+local function argsLua(packed)
+    if not packed then return "" end
+    local n = packed.n or #packed
+    local out = {}
+    for i = 1, n do out[i] = valLua(packed[i]) end
+    return table.concat(out, ", ")
+end
+
+----------------------------------------------------------------
+-- remote spy
+----------------------------------------------------------------
+local Spy = {
+    Recording = false, Hook = "none", Logs = {}, Feed = {}, FeedSeq = 0,
+    Total = 0, Out = 0, In = 0, Bind = 0, Queue = {}, QHead = 1, QTail = 0,
+    Opts = { Types = {}, Areas = {}, Ignore = {}, Only = {}, Max = 5000 },
+    Conns = {}, IncomingReady = false, Listeners = {}, LastOut = nil,
+}
+local TYPE_KEYS = { "Event", "Unreliable", "Function", "Incoming", "BindEvent", "BindFunction" }
+local TYPE_LABEL = {
+    Event = "RemoteEvent", Unreliable = "UnreliableRemoteEvent", Function = "RemoteFunction",
+    Incoming = "OnClientEvent", BindEvent = "BindableEvent", BindFunction = "BindableFunction",
+}
+local AREA_KEYS = { "Workspace", "ReplicatedStorage", "ReplicatedFirst", "Players", "Lighting", "SoundService", "Chat", "Other" }
+for _, k in ipairs(TYPE_KEYS) do
+    Spy.Opts.Types[k] = (k == "Event" or k == "Unreliable" or k == "Function")
+end
+for _, k in ipairs(AREA_KEYS) do Spy.Opts.Areas[k] = true end
+
+local CALL_INFO = {
+    RemoteEvent = { "FireServer", "Event", "Out" },
+    UnreliableRemoteEvent = { "FireServer", "Unreliable", "Out" },
+    RemoteFunction = { "InvokeServer", "Function", "Out" },
+    BindableEvent = { "Fire", "BindEvent", "Bind" },
+    BindableFunction = { "Invoke", "BindFunction", "Bind" },
+}
+local METHOD_OK = { FireServer = true, fireServer = true, InvokeServer = true, invokeServer = true, Fire = true, fire = true, Invoke = true, invoke = true }
+local IN_INFO = { "OnClientEvent", "Incoming", "In" }
+
+local function parseNames(s)
+    local set = {}
+    for part in tostring(s or ""):gmatch("[^,]+") do
+        local t = part:match("^%s*(.-)%s*$"):lower()
+        if t ~= "" then set[t] = true end
+    end
+    return set
+end
+
+local areaCache = setmetatable({}, { __mode = "k" })
+local function areaOf(inst)
+    local hit = areaCache[inst]
+    if hit then return hit end
+    local area = "Other"
+    local p = inst
+    while p and p.Parent ~= game do
+        if p.Name == "DefaultChatSystemChatEvents" then area = "Chat"; break end
+        p = p.Parent
+    end
+    if area == "Other" and p then
+        local cn = p.ClassName
+        if cn == "Chat" or cn == "TextChatService" then
+            area = "Chat"
+        elseif cn ~= "StarterGui" and cn ~= "StarterPlayer" then
+            for _, k in ipairs(AREA_KEYS) do
+                if cn == k then area = k; break end
+            end
+        end
+    end
+    areaCache[inst] = area
+    return area
+end
+
+local function passes(inst, typeKey)
+    local o = Spy.Opts
+    if not o.Types[typeKey] then return false end
+    if not o.Areas[areaOf(inst)] then return false end
+    local name = inst.Name:lower()
+    if o.Ignore[name] then return false end
+    if next(o.Only) and not o.Only[name] then return false end
+    return true
+end
+
+local function enqueue(inst, info, args, caller)
+    if Spy.QTail - Spy.QHead + 1 >= 6000 then return end
+    Spy.QTail += 1
+    Spy.Queue[Spy.QTail] = { inst, info, args, caller }
+end
+
+local function process(entry)
+    local inst, info, args, caller = entry[1], entry[2], entry[3], entry[4]
+    if not passes(inst, info[2]) then return end
+    Spy.Total += 1
+    if info[3] == "Out" then Spy.Out += 1 elseif info[3] == "In" then Spy.In += 1 else Spy.Bind += 1 end
+    local log = {
+        Method = info[1], Dir = info[3], Name = inst.Name, Class = inst.ClassName,
+        Inst = inst, Args = args, Caller = caller, Time = os.date("%H:%M:%S"),
+    }
+    if info[3] == "Out" or info[3] == "Bind" then Spy.LastOut = log end
+    if #Spy.Logs < Spy.Opts.Max then Spy.Logs[#Spy.Logs + 1] = log end
+    Spy.FeedSeq += 1
+    log.Seq = Spy.FeedSeq
+    Spy.Feed[#Spy.Feed + 1] = log
+    if #Spy.Feed > 16 then table.remove(Spy.Feed, 1) end
+    for _, fn in ipairs(Spy.Listeners) do pcall(fn, log) end
+end
+
+add(RS.Heartbeat:Connect(function()
+    if Spy.QTail < Spy.QHead then return end
+    local budget = 250
+    while Spy.QHead <= Spy.QTail and budget > 0 do
+        local e = Spy.Queue[Spy.QHead]
+        Spy.Queue[Spy.QHead] = nil
+        Spy.QHead += 1
+        budget -= 1
+        pcall(process, e)
+    end
+    if Spy.QTail < Spy.QHead then Spy.QHead = 1; Spy.QTail = 0 end
+end))
+
+local function installHook()
+    if Spy.Hook ~= "none" then return Spy.Hook ~= "unsupported" end
+    local wrap = newcclosure or function(f) return f end
+    local isExecutor = checkcaller or function() return false end
+    local getCaller = (type(getcallingscript) == "function") and getcallingscript or function() return nil end
+    local function make(old)
+        return wrap(function(self, ...)
+            if Spy.Recording and not isExecutor() and typeof(self) == "Instance" then
+                local method = METHOD_OK[getnamecallmethod()]
+                local info = method and CALL_INFO[self.ClassName]
+                if info and info[1] == method then
+                    local ok, caller = pcall(getCaller)
+                    enqueue(self, info, table.pack(...), ok and typeof(caller) == "Instance" and caller or nil)
+                end
+            end
+            return old(self, ...)
+        end)
+    end
+    local hooked = false
+    if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+        local ok = pcall(function()
+            local old
+            old = hookmetamethod(game, "__namecall", make(function(...) return old(...) end))
+        end)
+        if ok then Spy.Hook = "hookmetamethod"; hooked = true end
+    end
+    if not hooked and type(getrawmetatable) == "function" and type(getnamecallmethod) == "function" and type(setreadonly) == "function" then
+        local ok = pcall(function()
+            local mt = getrawmetatable(game)
+            local old = mt.__namecall
+            if not old then error("no __namecall") end
+            setreadonly(mt, false)
+            mt.__namecall = make(old)
+            setreadonly(mt, true)
+        end)
+        if ok then Spy.Hook = "getrawmetatable"; hooked = true end
+    end
+    if not hooked then Spy.Hook = "unsupported" end
+    return hooked
+end
+
+local function hookIncoming(inst)
+    if Spy.Conns[inst] then return end
+    if not (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent")) then return end
+    local ok, conn = pcall(function()
+        return inst.OnClientEvent:Connect(function(...)
+            if Spy.Recording and Spy.Opts.Types.Incoming then
+                enqueue(inst, IN_INFO, table.pack(...))
+            end
+        end)
+    end)
+    if ok and conn then Spy.Conns[inst] = conn end
+end
+
+function Spy.setupIncoming()
+    if Spy.IncomingReady then return end
+    Spy.IncomingReady = true
+    task.spawn(function()
+        local n = 0
+        local function scan(root)
+            pcall(function()
+                for _, d in ipairs(root:GetDescendants()) do
+                    hookIncoming(d)
+                    n += 1
+                    if n % 1500 == 0 then task.wait() end
+                end
+                Spy.Conns[root] = root.DescendantAdded:Connect(hookIncoming)
+            end)
+        end
+        for _, name in ipairs({ "ReplicatedStorage", "ReplicatedFirst", "Workspace", "Lighting", "SoundService", "Chat", "TextChatService" }) do
+            local ok, svc = pcall(function() return game:GetService(name) end)
+            if ok and svc then scan(svc) end
+        end
+        scan(LP)
+    end)
+end
+
+function Spy.setRecording(on)
+    Spy.Recording = on == true
+    if Spy.Recording then
+        if Spy.Hook == "none" then pcall(installHook) end
+        if Spy.Opts.Types.Incoming then Spy.setupIncoming() end
+    end
+end
+
+function Spy.clear()
+    Spy.Logs = {}; Spy.Feed = {}; Spy.Queue = {}
+    Spy.QHead = 1; Spy.QTail = 0
+    Spy.Total = 0; Spy.Out = 0; Spy.In = 0; Spy.Bind = 0
+    Spy.LastOut = nil
+end
+
+function Spy.feedLine(log)
+    local ok, s = pcall(argsLua, log.Args)
+    s = ok and s or ""
+    s = s:gsub("[\r\n]+", " ")
+    if #s > 80 then s = s:sub(1, 77) .. "..." end
+    return log.Method .. "  " .. log.Name .. "(" .. s .. ")"
+end
+
+function Spy.generateScript()
+    if #Spy.Logs == 0 then return nil end
+    local out = { "-- ARK HUB Remote Spy | PlaceId " .. tostring(game.PlaceId) .. " | " .. #Spy.Logs .. " entries", "" }
+    for i, log in ipairs(Spy.Logs) do
+        local p = pathOf(log.Inst, false)
+        local a = argsLua(log.Args)
+        if log.Dir == "In" then
+            out[#out + 1] = ("-- [" .. log.Time .. "] OnClientEvent " .. p .. " (" .. a .. ")"):gsub("[\r\n]+", " ")
+        else
+            out[#out + 1] = "-- [" .. log.Time .. "] " .. log.Class
+            out[#out + 1] = "local r" .. i .. " = " .. p
+            out[#out + 1] = "r" .. i .. ":" .. log.Method .. "(" .. a .. ")"
+            out[#out + 1] = ""
+        end
+        if i % 500 == 0 then task.wait() end
+    end
+    return table.concat(out, "\n")
+end
+
+function Spy.replayLast()
+    local log = Spy.LastOut
+    if not log or not log.Inst.Parent then return false end
+    local args, inst, method = log.Args, log.Inst, log.Method
+    if method == "FireServer" then
+        inst:FireServer(table.unpack(args, 1, args.n))
+    elseif method == "Fire" then
+        inst:Fire(table.unpack(args, 1, args.n))
+    else
+        task.spawn(function()
+            pcall(function()
+                if method == "Invoke" then return inst:Invoke(table.unpack(args, 1, args.n)) end
+                return inst:InvokeServer(table.unpack(args, 1, args.n))
+            end)
+        end)
+    end
+    return true
+end
+
+onUnload(function()
+    Spy.Recording = false
+    for _, c in pairs(Spy.Conns) do pcall(function() c:Disconnect() end) end
+end)
+
+----------------------------------------------------------------
+-- dumper
+----------------------------------------------------------------
+local D = {}
+local srcCache = setmetatable({}, { __mode = "k" })
+function D.readSource(inst)
+    local hit = srcCache[inst]
+    if hit then return hit[1], hit[2] end
+    if type(decompile) == "function" then
+        local ok, r = pcall(decompile, inst)
+        if ok and type(r) == "string" and r ~= "" then
+            srcCache[inst] = { r, "decompile" }
+            return r, "decompile"
+        end
+    end
+    local ok, r = pcall(function() return inst.Source end)
+    if ok and type(r) == "string" and r ~= "" then return r, "source" end
+    return nil, "unavailable"
+end
+
+local function collect(roots, pred)
+    local out, seen = {}, {}
+    for _, root in ipairs(roots) do
+        local ok, list = pcall(function() return root:GetDescendants() end)
+        if ok and type(list) == "table" then
+            for _, d in ipairs(list) do
+                local match = false
+                pcall(function() match = pred(d) end)
+                if match and not seen[d] then
+                    seen[d] = true
+                    out[#out + 1] = d
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return tostring(a:GetFullName()) < tostring(b:GetFullName()) end)
+    return out
+end
+
+local function longBracket(s)
+    local n = 0
+    while s:find("]" .. string.rep("=", n) .. "]", 1, true) do n += 1 end
+    local eq = string.rep("=", n)
+    return "[" .. eq .. "[\n" .. s .. "]" .. eq .. "]"
+end
+
+local function isScript(inst)
+    return inst:IsA("Script") or inst:IsA("LocalScript") or inst:IsA("ModuleScript")
+end
+
+local function propsOf(inst, refs)
+    local out = {}
+    local function put(k, v) out[#out + 1] = k .. " = " .. v end
+    local function try(k, f)
+        local ok, r = pcall(f)
+        if ok and r ~= nil then put(k, r) end
+    end
+    local function col(c) return string.format("Color3.fromRGB(%d, %d, %d)", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)) end
+    local function vec(v) return string.format("Vector3.new(%s, %s, %s)", v.X, v.Y, v.Z) end
+    local function str(s) return string.format("%q", tostring(s)) end
+    pcall(function()
+        if inst:IsA("BasePart") then
+            put("Position", vec(inst.Position))
+            put("Size", vec(inst.Size))
+            put("Color", col(inst.Color))
+            put("Material", "Enum.Material." .. inst.Material.Name)
+            put("Transparency", tostring(inst.Transparency))
+            put("Anchored", tostring(inst.Anchored))
+            put("CanCollide", tostring(inst.CanCollide))
+            put("Orientation", vec(inst.Orientation))
+            if inst:IsA("Part") and inst.Shape ~= Enum.PartType.Block then
+                put("Shape", "Enum.PartType." .. inst.Shape.Name)
+            end
+            if inst:IsA("MeshPart") then
+                put("MeshId", str(inst.MeshId))
+                put("TextureID", str(inst.TextureID))
+            end
+        elseif inst:IsA("Decal") or inst:IsA("Texture") then
+            put("Texture", str(inst.Texture))
+            put("Face", "Enum.NormalId." .. inst.Face.Name)
+        elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+            put("Color", col(inst.Color))
+            put("Brightness", tostring(inst.Brightness))
+            put("Range", tostring(inst.Range))
+            if inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then put("Angle", tostring(inst.Angle)) end
+        elseif inst:IsA("Model") then
+            if inst.PrimaryPart and refs[inst.PrimaryPart] then put("PrimaryPart", refs[inst.PrimaryPart]) end
+        elseif inst:IsA("ValueBase") then
+            local v = inst.Value
+            local t = typeof(v)
+            if t == "string" then put("Value", str(v))
+            elseif t == "number" or t == "boolean" then put("Value", tostring(v))
+            elseif t == "Color3" then put("Value", col(v))
+            elseif t == "Vector3" then put("Value", vec(v))
+            elseif t == "CFrame" then put("Value", valLua(v))
+            elseif t == "BrickColor" then put("Value", "BrickColor.new(" .. str(tostring(v)) .. ")")
+            elseif t == "Instance" then if refs[v] then put("Value", refs[v]) end
+            else put("Value", str(tostring(v))) end
+        elseif inst:IsA("ScreenGui") then
+            try("ResetOnSpawn", function() return tostring(inst.ResetOnSpawn) end)
+            try("ZIndexBehavior", function() return "Enum.ZIndexBehavior." .. inst.ZIndexBehavior.Name end)
+            try("DisplayOrder", function() return tostring(inst.DisplayOrder) end)
+        elseif inst:IsA("GuiObject") then
+            try("BackgroundColor3", function() return col(inst.BackgroundColor3) end)
+            try("BackgroundTransparency", function() return tostring(inst.BackgroundTransparency) end)
+            try("BorderSizePixel", function() return tostring(inst.BorderSizePixel) end)
+            try("Size", function() return string.format("UDim2.new(%s, %s, %s, %s)", inst.Size.X.Scale, inst.Size.X.Offset, inst.Size.Y.Scale, inst.Size.Y.Offset) end)
+            try("Position", function() return string.format("UDim2.new(%s, %s, %s, %s)", inst.Position.X.Scale, inst.Position.X.Offset, inst.Position.Y.Scale, inst.Position.Y.Offset) end)
+            try("Visible", function() return tostring(inst.Visible) end)
+            try("ZIndex", function() return tostring(inst.ZIndex) end)
+            try("LayoutOrder", function() return tostring(inst.LayoutOrder) end)
+            if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+                try("Text", function() return str(inst.Text) end)
+                try("TextColor3", function() return col(inst.TextColor3) end)
+                try("TextSize", function() return tostring(inst.TextSize) end)
+                try("Font", function() return "Enum.Font." .. inst.Font.Name end)
+            elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+                try("Image", function() return str(inst.Image) end)
+                try("ImageColor3", function() return col(inst.ImageColor3) end)
+            end
+        end
+    end)
+    return out
+end
+
+function D.instanceScript(roots, opts)
+    opts = opts or {}
+    local lines, refs, n = {}, {}, 0
+    lines[#lines + 1] = "local _o = {}"
+    lines[#lines + 1] = "local function _new(class, name, parent)"
+    lines[#lines + 1] = "    local ok, obj = pcall(Instance.new, class)"
+    lines[#lines + 1] = "    if not ok then return nil end"
+    lines[#lines + 1] = "    obj.Name = name"
+    lines[#lines + 1] = "    obj.Parent = parent"
+    lines[#lines + 1] = "    return obj"
+    lines[#lines + 1] = "end"
+    lines[#lines + 1] = ""
+    local function emit(inst, isRoot)
+        n += 1
+        local ref = "_o[" .. n .. "]"
+        refs[inst] = ref
+        if isRoot then
+            local expr = opts.rootExpr and opts.rootExpr(inst)
+            lines[#lines + 1] = ref .. " = " .. (expr or ("game:GetService(" .. string.format("%q", inst.ClassName) .. ")"))
+            return
+        end
+        local parentRef = refs[inst.Parent] or "nil"
+        lines[#lines + 1] = ref .. " = _new(" .. string.format("%q", inst.ClassName) .. ", " .. string.format("%q", inst.Name) .. ", " .. parentRef .. ")"
+        for _, prop in ipairs(propsOf(inst, refs)) do
+            lines[#lines + 1] = "pcall(function() " .. ref .. "." .. prop .. " end)"
+        end
+        if opts.decompile and isScript(inst) and type(decompile) == "function" then
+            local ok, src = pcall(decompile, inst)
+            if ok and type(src) == "string" and src ~= "" then
+                lines[#lines + 1] = "pcall(function() " .. ref .. ".Source = " .. longBracket(src) .. " end)"
+            end
+        end
+    end
+    local function walk(inst)
+        pcall(function()
+            local kids = inst:GetChildren()
+            table.sort(kids, function(a, b) return a.Name < b.Name end)
+            for _, child in ipairs(kids) do
+                if not (opts.skipScripts and isScript(child)) then
+                    emit(child, false)
+                    if n % 300 == 0 then task.wait() end
+                    walk(child)
+                end
+            end
+        end)
+    end
+    for _, root in ipairs(roots) do
+        emit(root, true)
+        walk(root)
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "return _o"
+    return table.concat(lines, "\n")
+end
+
+local function dumpScripts(roots, opts, folder, defaultName, clientMode)
+    if type(writefile) ~= "function" then
+        return { ok = false, error = L("nowrite"), count = 0, readable = 0, unavailable = 0 }
+    end
+    if not U.folder(folder) then
+        return { ok = false, error = L("nofolder", folder), count = 0, readable = 0, unavailable = 0 }
+    end
+    local list = collect(roots, function(d)
+        if d:IsA("LocalScript") then
+            if clientMode then
+                local disabled = false
+                pcall(function() disabled = d.Disabled end)
+                return not disabled
+            end
+            return opts.LocalScript ~= false
+        end
+        if d:IsA("ModuleScript") then return opts.ModuleScript ~= false end
+        return false
+    end)
+    local name = U.safe(opts.FileName or defaultName)
+    local manifest, code = {}, {}
+    local readable, unavailable = 0, 0
+    manifest[#manifest + 1] = "ARK SCRIPT DUMP"
+    manifest[#manifest + 1] = "PlaceId: " .. game.PlaceId
+    manifest[#manifest + 1] = "Total: " .. #list
+    manifest[#manifest + 1] = ""
+    for i, s in ipairs(list) do
+        if opts.onProgress then pcall(opts.onProgress, i, #list) end
+        if i % 8 == 0 then task.wait() end
+        local src, how = D.readSource(s)
+        local p = pathOf(s, true)
+        manifest[#manifest + 1] = s.ClassName .. " | " .. p .. " | " .. how
+        if src then
+            readable += 1
+            code[#code + 1] = "-- " .. s.ClassName .. " | " .. p .. " | " .. how
+            code[#code + 1] = src
+            code[#code + 1] = ""
+        else
+            unavailable += 1
+            code[#code + 1] = "-- " .. s.ClassName .. " | " .. p
+            code[#code + 1] = "-- SOURCE_UNAVAILABLE"
+            code[#code + 1] = ""
+        end
+    end
+    local mPath = folder .. "/" .. name .. "_Manifest_" .. game.PlaceId .. ".txt"
+    local cPath = folder .. "/" .. name .. "_Code_" .. game.PlaceId .. ".lua"
+    local ok1 = U.write(mPath, table.concat(manifest, "\n"))
+    local ok2 = U.write(cPath, table.concat(code, "\n"))
+    return {
+        ok = ok1 and ok2, count = #list, readable = readable, unavailable = unavailable,
+        manifest = mPath, code = cPath, error = (not (ok1 and ok2)) and L("files") or nil,
+    }
+end
+
+function D.scripts(roots, opts) return dumpScripts(roots, opts, "ArkHub_service", "ClientScripts", false) end
+
+function D.client(opts)
+    local roots = {}
+    local function addRoot(r) if typeof(r) == "Instance" then roots[#roots + 1] = r end end
+    addRoot(LP:FindFirstChildOfClass("PlayerGui"))
+    addRoot(LP:FindFirstChild("PlayerScripts"))
+    addRoot(LP.Character)
+    addRoot(LP:FindFirstChildOfClass("Backpack"))
+    pcall(function() addRoot(game:GetService("ReplicatedFirst")) end)
+    pcall(function() addRoot(game:GetService("ReplicatedStorage")) end)
+    return dumpScripts(roots, opts, "ArkHub_service", "ClientRuntime", true)
+end
+
+function D.remotes(roots, opts)
+    local name = U.safe(opts.FileName or "RemoteDump")
+    local list = collect(roots, function(d)
+        return (opts.RemoteEvent ~= false and d:IsA("RemoteEvent"))
+            or (opts.RemoteFunction ~= false and d:IsA("RemoteFunction"))
+    end)
+    if type(writefile) ~= "function" then return { ok = false, error = L("nowrite"), remotes = 0 } end
+    if not U.folder("ArkHub_service") then return { ok = false, error = L("nofolder", "ArkHub_service"), remotes = 0 } end
+    local manifest = { "ARK REMOTE DUMP", "PlaceId: " .. game.PlaceId, "Total: " .. #list, "" }
+    local code = {
+        "-- ARK REMOTE DUMP | PlaceId " .. game.PlaceId,
+        "local _try = function(f) local ok, v = pcall(f) return ok and v or nil end",
+        "local Remotes = {}", "",
+    }
+    for i, r in ipairs(list) do
+        local p = pathOf(r, true)
+        manifest[#manifest + 1] = r.ClassName .. " | " .. p
+        code[#code + 1] = "Remotes[" .. i .. "] = {ClassName = " .. string.format("%q", r.ClassName)
+            .. ", Path = " .. string.format("%q", p)
+            .. ", Instance = _try(function() return " .. p .. " end)}"
+    end
+    code[#code + 1] = ""
+    code[#code + 1] = "return Remotes"
+    local tPath = "ArkHub_service/" .. name .. "_" .. game.PlaceId .. ".txt"
+    local cPath = "ArkHub_service/" .. name .. "_" .. game.PlaceId .. ".lua"
+    local ok1 = U.write(tPath, table.concat(manifest, "\n"))
+    local ok2 = U.write(cPath, table.concat(code, "\n"))
+    return { ok = ok1 and ok2, remotes = #list, txt = tPath, code = cPath, error = (not (ok1 and ok2)) and L("files") or nil }
+end
+
+local ussiFn = nil
+local USSI_URLS = {
+    "https://codeberg.org/phoriah/UniversalSynSaveInstance/raw/branch/main/saveinstance.luau",
+    "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/saveinstance.luau",
+    "https://raw.githubusercontent.com/luau/UniversalSynSaveInstance/main/saveinstance.luau",
+}
+local function getUssi()
+    if ussiFn then return ussiFn end
+    for _, url in ipairs(USSI_URLS) do
+        local ok, fn = pcall(function()
+            local body = game:HttpGet(url)
+            if type(body) ~= "string" or #body < 2000 then error("bad body") end
+            return compile(body, "saveinstance")()
+        end)
+        if ok and type(fn) == "function" then ussiFn = fn; return fn end
+    end
+    return nil
+end
+
+local function findSaved(base)
+    for _, ext in ipairs({ ".rbxl", ".rbxlx", ".rbxm", ".rbxmx" }) do
+        local ok, hit = pcall(function() return type(isfile) == "function" and isfile(base .. ext) end)
+        if ok and hit then return base .. ext end
+    end
+    if type(listfiles) == "function" then
+        local ok, list = pcall(listfiles, "")
+        if ok and type(list) == "table" then
+            for _, f in ipairs(list) do
+                local name = tostring(f):gsub("\\", "/"):match("([^/]+)$") or ""
+                if name:sub(1, #base) == base and (name:match("%.rbxl$") or name:match("%.rbxlx$")) then
+                    return name
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function D.rbxl(name, extra)
+    if type(writefile) ~= "function" then return false, L("nowrite") end
+    local base = U.safe(name):gsub("%.rbxlx?$", "")
+    pcall(function()
+        for _, ext in ipairs({ ".rbxl", ".rbxlx" }) do
+            if isfile(base .. ext) then delfile(base .. ext) end
+        end
+    end)
+    local opts = {
+        FilePath = base, mode = "optimized", noscripts = true,
+        ShowStatus = false, SavePlayers = false, AvoidFileOverwrite = false,
+    }
+    for k, v in pairs(extra or {}) do opts[k] = v end
+    local errors = {}
+    local function attempt(fn, label, seconds)
+        if type(fn) ~= "function" then
+            errors[#errors + 1] = label .. " n/a"
+            return nil
+        end
+        local ok, err = pcall(fn, opts)
+        if not ok then
+            errors[#errors + 1] = label .. ": " .. tostring(err)
+            return nil
+        end
+        for _ = 1, seconds * 4 do
+            local hit = findSaved(base)
+            if hit then return hit end
+            task.wait(0.25)
+        end
+        errors[#errors + 1] = label .. ": no file"
+        return nil
+    end
+    local hit = attempt(getUssi(), "USSI", 3)
+    if hit then return true, hit end
+    if type(saveinstance) == "function" then
+        hit = attempt(saveinstance, "saveinstance", 90)
+        if hit then return true, hit end
+    end
+    return false, table.concat(errors, " | ")
+end
+
+function D.waitFile(path, timeout)
+    local t0 = os.clock()
+    while os.clock() - t0 < (timeout or 10) do
+        local ok, hit = pcall(function() return type(isfile) == "function" and isfile(path) end)
+        if ok and hit then return true end
+        task.wait(0.25)
+    end
+    return false
+end
+
+----------------------------------------------------------------
+-- script search index
+----------------------------------------------------------------
+local IX = { entries = {}, running = false, cancel = false, done = 0, total = 0, failed = 0, lines = 0, onProgress = nil }
+
+local function splitLines(s)
+    local out = {}
+    for line in (s .. "\n"):gmatch("(.-)\r?\n") do out[#out + 1] = line end
+    return out
+end
+
+local function pathParts(inst)
+    local out = {}
+    local p = inst
+    while p and p ~= game do table.insert(out, 1, p.Name); p = p.Parent end
+    return out
+end
+
+local function resolvePath(parts)
+    local cur = game
+    for i, name in ipairs(parts or {}) do
+        local child
+        if i == 1 then
+            pcall(function() child = game:FindFirstChild(name) or game:GetService(name) end)
+        else
+            child = cur:FindFirstChild(name)
+        end
+        if not child then return nil end
+        cur = child
+    end
+    return cur ~= game and cur or nil
+end
+
+local function ixCollect(includeModules)
+    local out, seen = {}, {}
+    local function consider(s)
+        if seen[s] then return end
+        local ok, match = pcall(function()
+            if s:IsA("LocalScript") then return true end
+            if includeModules and s:IsA("ModuleScript") then return true end
+            return s:IsA("Script") and s.RunContext == Enum.RunContext.Client
+        end)
+        if ok and match then
+            seen[s] = true
+            out[#out + 1] = s
+        end
+    end
+    if type(getscripts) == "function" then
+        pcall(function() for _, s in ipairs(getscripts()) do consider(s) end end)
+    end
+    if includeModules and type(getloadedmodules) == "function" then
+        pcall(function() for _, s in ipairs(getloadedmodules()) do consider(s) end end)
+    end
+    local roots = {
+        LP:FindFirstChildOfClass("PlayerGui"), LP:FindFirstChild("PlayerScripts"),
+        LP.Character, LP:FindFirstChildOfClass("Backpack"),
+    }
+    for _, name in ipairs({ "ReplicatedFirst", "ReplicatedStorage", "StarterPlayer", "StarterGui" }) do
+        pcall(function() roots[#roots + 1] = game:GetService(name) end)
+    end
+    for _, root in ipairs(roots) do
+        if root then
+            pcall(function() for _, d in ipairs(root:GetDescendants()) do consider(d) end end)
+        end
+    end
+    return out
+end
+
+local function ixCachePath() return "ArkHub_service/ScriptIndex_" .. game.PlaceId .. ".json" end
+
+function IX.saveCache()
+    if #IX.entries == 0 then return false end
+    U.folder("ArkHub_service")
+    local packed = {}
+    for _, e in ipairs(IX.entries) do
+        packed[#packed + 1] = { p = e.parts, c = e.class, s = table.concat(e.lines, "\n") }
+    end
+    local ok, json = pcall(function() return Http:JSONEncode(packed) end)
+    return ok and U.write(ixCachePath(), json) == true
+end
+
+function IX.loadCache()
+    local ok, data = pcall(function()
+        if isfile and readfile and isfile(ixCachePath()) then
+            return Http:JSONDecode(readfile(ixCachePath()))
+        end
+        return nil
+    end)
+    if not ok or type(data) ~= "table" then return false end
+    local entries, lines = {}, 0
+    for i, e in ipairs(data) do
+        local inst = resolvePath(e.p)
+        local ls = splitLines(e.s or "")
+        lines += #ls
+        entries[#entries + 1] = {
+            inst = inst, parts = e.p, name = e.p[#e.p] or "?", class = e.c, lines = ls,
+        }
+        if inst then srcCache[inst] = { e.s, "cache" } end
+        if i % 50 == 0 then task.wait() end
+    end
+    IX.entries = entries
+    IX.lines = lines
+    IX.done = #entries
+    IX.total = #entries
+    IX.failed = 0
+    return true
+end
+
+function IX.clear()
+    IX.cancel = true
+    IX.entries = {}; IX.lines = 0; IX.done = 0; IX.total = 0; IX.failed = 0
+    pcall(function() if delfile and isfile(ixCachePath()) then delfile(ixCachePath()) end end)
+end
+
+function IX.build(includeModules, saveAfter)
+    if IX.running then return false, "busy" end
+    if type(decompile) ~= "function" then return false, "nodecompile" end
+    IX.running = true
+    IX.cancel = false
+    task.spawn(function()
+        local list = ixCollect(includeModules)
+        local entries, lines = {}, 0
+        IX.done = 0; IX.total = #list; IX.failed = 0
+        for i, s in ipairs(list) do
+            if IX.cancel or Dead then break end
+            local src = D.readSource(s)
+            if src then
+                local ls = splitLines(src)
+                lines += #ls
+                local ok, parts = pcall(pathParts, s)
+                entries[#entries + 1] = {
+                    inst = s, parts = ok and parts or { s.Name },
+                    name = s.Name, class = s.ClassName, lines = ls,
+                }
+            else
+                IX.failed += 1
+            end
+            IX.done = i
+            IX.entries = entries
+            IX.lines = lines
+            if IX.onProgress then pcall(IX.onProgress) end
+            task.wait()
+        end
+        IX.running = false
+        if saveAfter and not IX.cancel then IX.saveCache() end
+        if IX.onProgress then pcall(IX.onProgress, true) end
+    end)
+    return true
+end
+
+local function patternEscape(s) return s:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0") end
+
+function IX.find(query, opts)
+    opts = opts or {}
+    local results, total = {}, 0
+    if not query or query == "" then return results, 0 end
+    local q = opts.matchCase and query or query:lower()
+    local frontier = opts.wholeWord and ("%f[%w_]" .. patternEscape(q) .. "%f[^%w_]") or nil
+    local limit = opts.limit or 200
+    local scanned = 0
+    for _, e in ipairs(IX.entries) do
+        for i, line in ipairs(e.lines) do
+            local hay = opts.matchCase and line or line:lower()
+            local pos = frontier and hay:find(frontier) or hay:find(q, 1, true)
+            if pos then
+                total += 1
+                if #results < limit then
+                    results[#results + 1] = { entry = e, line = i, text = line }
+                end
+            end
+            scanned += 1
+            if scanned % 4000 == 0 then task.wait() end
+        end
+    end
+    return results, total
+end
+
+function IX.context(result, radius)
+    local lines = result.entry.lines
+    local r = radius or 2
+    local out = {}
+    for i = math.max(1, result.line - r), math.min(#lines, result.line + r) do
+        local text = lines[i]:gsub("^%s+", "")
+        if #text > 90 then text = text:sub(1, 87) .. "..." end
+        out[#out + 1] = (i == result.line and "> " or "  ") .. i .. "  " .. text
+    end
+    return out
+end
+
+onUnload(function() IX.cancel = true end)
+
+----------------------------------------------------------------
+-- explorer (self-contained window, independent of Vantix)
+----------------------------------------------------------------
+local Dex = {
+    Gui = nil, Selected = nil, Picking = false, Live = true, Dead = false,
+    Expanded = setmetatable({}, { __mode = "k" }),
+    Watchers = {}, Highlights = setmetatable({}, { __mode = "k" }),
+    Query = "", Filter = "All", NilList = {},
+    onSelect = nil, onOpen = nil, onClose = nil, ExcludeGui = nil,
+}
+local R = {}
+local dexConns = {}
+local flat = {}
+local rowPool = {}
+local propCells = {}
+local searchToken = 0
+local searchTotal = 0
+local logCount = 0
+local toastToken = 0
+local viewing = nil
+local selBox = nil
+
+local function dadd(c) dexConns[#dexConns + 1] = c; return c end
+
+local function mk(class, props)
+    local o = Instance.new(class)
+    local parent = nil
+    for k, v in pairs(props or {}) do
+        if k == "Parent" then parent = v else o[k] = v end
+    end
+    if o:IsA("GuiObject") then o.BorderSizePixel = 0 end
+    if parent then o.Parent = parent end
+    return o
+end
+local function corner(o, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 8), Parent = o }) end
+local function stroke(o, col, t)
+    return mk("UIStroke", { Color = col or C.line, Transparency = t or 0, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = o })
+end
+local function pad(o, l, r, t, b)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, l or 0), PaddingRight = UDim.new(0, r or l or 0), PaddingTop = UDim.new(0, t or 0), PaddingBottom = UDim.new(0, b or t or 0), Parent = o })
+end
+local function label(props)
+    props.BackgroundTransparency = props.BackgroundTransparency or 1
+    props.Font = props.Font or Enum.Font.BuilderSans
+    props.TextSize = props.TextSize or 13
+    props.TextColor3 = props.TextColor3 or C.text
+    if props.TextXAlignment == nil then props.TextXAlignment = Enum.TextXAlignment.Left end
+    local class = props.Class or "TextLabel"
+    props.Class = nil
+    return mk(class, props)
+end
+local function clearList(list)
+    for _, ch in ipairs(list:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+end
+local function scrollList(parent)
+    local sf = mk("ScrollingFrame", {
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0),
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = C.line, Parent = parent,
+    })
+    pad(sf, 0, 8, 0, 8)
+    mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = sf })
+    return sf
+end
+
+local function toast(text, kind)
+    if not R.toast then return end
+    toastToken += 1
+    local token = toastToken
+    R.toastDot.BackgroundColor3 = kind == "error" and C.bad or kind == "warn" and C.warn or C.good
+    R.toast.Text = tostring(text)
+    R.toast.TextTransparency = 0
+    R.toastDot.BackgroundTransparency = 0
+    task.delay(2.2, function()
+        if token ~= toastToken or not R.toast then return end
+        U.tween(R.toast, 0.4, { TextTransparency = 1 })
+        U.tween(R.toastDot, 0.4, { BackgroundTransparency = 1 })
+    end)
+end
+
+local function logAdd(text, kind)
+    if not R.logList then return end
+    logCount += 1
+    R.logEmpty.Visible = false
+    local col = kind == "error" and C.bad or kind == "success" and C.good or C.accent
+    local row = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 20), LayoutOrder = logCount, Parent = R.logList })
+    corner(mk("Frame", { BackgroundColor3 = col, Size = UDim2.fromOffset(5, 5), Position = UDim2.fromOffset(4, 8), Parent = row }), 3)
+    label({
+        Text = os.date("%H:%M:%S") .. "   " .. text, Font = Enum.Font.Code, TextSize = 12,
+        TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.fromOffset(16, 0),
+        Size = UDim2.new(1, -16, 1, 0), Parent = row,
+    })
+    local kids = R.logList:GetChildren()
+    if #kids > 320 then
+        for _, ch in ipairs(kids) do
+            if ch:IsA("Frame") and ch.LayoutOrder < logCount - 300 then ch:Destroy() end
+        end
+    end
+    if R.tab == "log" then
+        task.defer(function() R.logList.CanvasPosition = Vector2.new(0, 1e7) end)
+    end
+end
+
+local function tagOf(inst)
+    local ok, cn = pcall(function() return inst.ClassName end)
+    if not ok then return "??", C.faint, "All" end
+    local isService = false
+    pcall(function() isService = inst.Parent == game end)
+    if isService then return cn:sub(1, 2), C.accent, "All" end
+    local map = {
+        LocalScript = { "LS", C.warn, "Scripts" }, ModuleScript = { "MS", Color3.fromRGB(45, 212, 191), "Scripts" },
+        Script = { "SS", Color3.fromRGB(148, 163, 184), "Scripts" },
+        RemoteEvent = { "RE", Color3.fromRGB(244, 114, 182), "Remotes" },
+        UnreliableRemoteEvent = { "UR", Color3.fromRGB(244, 114, 182), "Remotes" },
+        RemoteFunction = { "RF", Color3.fromRGB(236, 72, 153), "Remotes" },
+        BindableEvent = { "BE", Color3.fromRGB(232, 121, 249), "Remotes" },
+        BindableFunction = { "BF", Color3.fromRGB(232, 121, 249), "Remotes" },
+        Model = { "Md", Color3.fromRGB(167, 139, 250), "Models" },
+        Folder = { "Fd", Color3.fromRGB(161, 161, 170), "All" },
+        Humanoid = { "Hu", C.good, "All" }, Player = { "Pl", C.good, "All" },
+        Camera = { "Ca", Color3.fromRGB(125, 211, 252), "All" },
+    }
+    local hit = map[cn]
+    if hit then return hit[1], hit[2], hit[3] end
+    local function isa(class)
+        local ok2, r = pcall(function() return inst:IsA(class) end)
+        return ok2 and r
+    end
+    if isa("BasePart") then
+        local t = cn == "MeshPart" and "Me" or cn == "UnionOperation" and "Un" or cn == "Part" and "Pt" or "Bp"
+        return t, Color3.fromRGB(96, 165, 250), "Parts"
+    end
+    if isa("GuiBase2d") then
+        local t = ({ ScreenGui = "SG", Frame = "Fr", TextLabel = "TL", TextButton = "TB", TextBox = "Tx", ImageLabel = "IL", ImageButton = "IB", ScrollingFrame = "SF" })[cn] or "Gu"
+        return t, Color3.fromRGB(34, 211, 238), "GUI"
+    end
+    if isa("ValueBase") then return "Va", Color3.fromRGB(148, 163, 184), "All" end
+    if isa("Sound") then return "So", Color3.fromRGB(251, 146, 60), "All" end
+    if isa("Light") then return "Li", Color3.fromRGB(253, 224, 71), "All" end
+    if isa("Tool") then return "To", Color3.fromRGB(251, 146, 60), "All" end
+    return cn:sub(1, 1):upper() .. cn:sub(2, 2), Color3.fromRGB(113, 113, 122), "All"
+end
+
+local function isSpatial(inst)
+    local ok, r = pcall(function() return inst:IsA("BasePart") or inst:IsA("Model") end)
+    return ok and r
+end
+local function isPart(inst)
+    local ok, r = pcall(function() return inst:IsA("BasePart") end)
+    return ok and r
+end
+local function pivotOf(inst)
+    if inst:IsA("BasePart") then return inst.CFrame end
+    local ok, r = pcall(function() return inst:GetPivot() end)
+    return ok and r or nil
+end
+
+local function fullName(inst)
+    local ok, s = pcall(function()
+        local out = ""
+        local p = inst
+        while p and p ~= game do
+            local n = p.Name
+            if p.Parent == game then
+                out = ":GetService(\"" .. p.ClassName .. "\")" .. out
+            elseif n:match("^[%a_][%w_]*$") then
+                out = "." .. n .. out
+            else
+                out = "[\"" .. n:gsub("\"", "\\\"") .. "\"]" .. out
+            end
+            p = p.Parent
+        end
+        return "game" .. out
+    end)
+    return ok and s or tostring(inst)
+end
+
+local function fmtNum(n)
+    if n ~= n then return "nan" end
+    if math.abs(n) >= 1e6 then return string.format("%.4g", n) end
+    return (string.format("%.3f", n):gsub("%.?0+$", ""))
+end
+local function fmtVal(v)
+    local t = typeof(v)
+    if t == "string" then return v end
+    if t == "number" then return fmtNum(v) end
+    if t == "boolean" then return tostring(v) end
+    if t == "Vector3" then return fmtNum(v.X) .. ", " .. fmtNum(v.Y) .. ", " .. fmtNum(v.Z) end
+    if t == "Vector2" then return fmtNum(v.X) .. ", " .. fmtNum(v.Y) end
+    if t == "Color3" then
+        return math.floor(v.R * 255 + 0.5) .. ", " .. math.floor(v.G * 255 + 0.5) .. ", " .. math.floor(v.B * 255 + 0.5)
+    end
+    if t == "UDim2" then return "{" .. fmtNum(v.X.Scale) .. ", " .. v.X.Offset .. "}, {" .. fmtNum(v.Y.Scale) .. ", " .. v.Y.Offset .. "}" end
+    if t == "CFrame" then local p = v.Position; return fmtNum(p.X) .. ", " .. fmtNum(p.Y) .. ", " .. fmtNum(p.Z) end
+    if t == "EnumItem" then return v.Name end
+    if t == "BrickColor" then return v.Name end
+    if t == "Instance" then return v.Name end
+    if t == "nil" then return "nil" end
+    return tostring(v)
+end
+local function parseNums(s)
+    local out = {}
+    for m in tostring(s):gmatch("-?%d+%.?%d*e?-?%d*") do out[#out + 1] = tonumber(m) end
+    return out
+end
+local function parseVal(cur, text)
+    local t = typeof(cur)
+    if t == "string" then return text end
+    if t == "number" then
+        local n = tonumber(text)
+        if n == nil then error("not a number") end
+        return n
+    end
+    local nums = parseNums(text)
+    if t == "Vector3" then assert(#nums >= 3, "x, y, z"); return Vector3.new(nums[1], nums[2], nums[3]) end
+    if t == "Vector2" then assert(#nums >= 2, "x, y"); return Vector2.new(nums[1], nums[2]) end
+    if t == "Color3" then assert(#nums >= 3, "r, g, b"); return Color3.fromRGB(nums[1], nums[2], nums[3]) end
+    if t == "UDim2" then assert(#nums >= 4, "{sx, ox}, {sy, oy}"); return UDim2.new(nums[1], nums[2], nums[3], nums[4]) end
+    if t == "CFrame" then assert(#nums >= 3, "x, y, z"); return CFrame.new(nums[1], nums[2], nums[3]) * cur.Rotation end
+    if t == "EnumItem" then return text:match("([%w_]+)%s*$") end
+    if t == "BrickColor" then return BrickColor.new(text) end
+    error("read-only")
+end
+local EDITABLE = { string = true, number = true, Vector3 = true, Vector2 = true, Color3 = true, UDim2 = true, CFrame = true, EnumItem = true, BrickColor = true }
+local READONLY_PROP = { ClassName = true, UserId = true, AccountAge = true, Parent = true }
+local PROP_LIST = {
+    "Name", "ClassName", "Parent", "Archivable", "Value", "Text", "Visible", "Enabled", "Disabled",
+    "Position", "Size", "CFrame", "Orientation", "Color", "BrickColor", "Material", "Transparency",
+    "Reflectance", "Anchored", "CanCollide", "CanTouch", "CanQuery", "Massless", "Shape", "MeshId",
+    "TextureID", "Image", "ImageColor3", "ImageTransparency", "BackgroundColor3", "BackgroundTransparency",
+    "TextColor3", "TextSize", "Font", "ZIndex", "LayoutOrder", "AnchorPoint", "SoundId", "Volume",
+    "PlaybackSpeed", "Looped", "Playing", "TimePosition", "Health", "MaxHealth", "WalkSpeed",
+    "JumpPower", "JumpHeight", "DisplayName", "UserId", "AccountAge", "Team", "TeamColor",
+    "PrimaryPart", "Brightness", "ClockTime", "FogEnd", "FogStart", "Ambient", "OutdoorAmbient",
+    "FieldOfView", "CameraType", "CameraSubject",
+}
+
+local function sortedChildren(inst)
+    local ok, kids = pcall(function() return inst:GetChildren() end)
+    if not ok then return {} end
+    pcall(function()
+        table.sort(kids, function(a, b)
+            local an, bn = a.Name:lower(), b.Name:lower()
+            if an == bn then return a.ClassName < b.ClassName end
+            return an < bn
+        end)
+    end)
+    return kids
+end
+local function hasKids(inst)
+    local ok, r = pcall(function() return #inst:GetChildren() > 0 end)
+    return ok and r
+end
+
+local flatten
+flatten = function(inst, depth, hint)
+    local open = Dex.Expanded[inst] == true
+    flat[#flat + 1] = { inst = inst, depth = depth, kids = hasKids(inst), open = open, hint = hint }
+    if open then
+        for _, child in ipairs(sortedChildren(inst)) do
+            if child ~= Dex.Gui then flatten(child, depth + 1) end
+        end
+    end
+end
+
+local renderTree, rebuild, selectInst, showProps, showAttrs, showSource, setTab, rebuildActions
+
+local SERVICES = {
+    "Workspace", "Players", "Lighting", "MaterialService", "ReplicatedFirst", "ReplicatedStorage",
+    "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer",
+    "Teams", "SoundService", "Chat", "TextChatService", "LocalizationService", "InsertService",
+}
+
+local function updateStatus(scanning)
+    if not R.status then return end
+    local text
+    if scanning then
+        text = L("scanning")
+    elseif Dex.Query == "" and Dex.Filter == "All" then
+        text = L("nodes", U.commas(#flat))
+    else
+        text = L("results", U.commas(searchTotal))
+    end
+    local n = 0
+    for _ in pairs(Dex.Watchers) do n += 1 end
+    if n > 0 then text ..= "   ·   " .. L("watching", n) end
+    R.status.Text = text
+end
+
+rebuild = function()
+    flat = {}
+    if Dex.Query == "" and Dex.Filter == "All" then
+        for _, name in ipairs(SERVICES) do
+            local ok, svc = pcall(function() return game:GetService(name) end)
+            if ok and svc then pcall(flatten, svc, 0) end
+        end
+        if R.tree then renderTree(); updateStatus() end
+        return
+    end
+    searchToken += 1
+    local token = searchToken
+    local q = Dex.Query:lower()
+    local filter = Dex.Filter
+    if R.tree then updateStatus(true) end
+    task.spawn(function()
+        local ok, list = pcall(function() return game:GetDescendants() end)
+        if not ok then return end
+        local rows = {}
+        searchTotal = 0
+        for i, d in ipairs(list) do
+            if token ~= searchToken or Dex.Dead then return end
+            local okN, n = pcall(function() return d.Name:lower() end)
+            local okC, c = pcall(function() return d.ClassName:lower() end)
+            local match = q == "" or (okN and n:find(q, 1, true)) or (okC and c:find(q, 1, true))
+            if match and filter ~= "All" then
+                local _, _, cat = tagOf(d)
+                match = cat == filter
+            end
+            if match then
+                local okX, hidden = pcall(function()
+                    return d:IsDescendantOf(CoreGui)
+                        or (Dex.Gui and d:IsDescendantOf(Dex.Gui))
+                        or (Dex.ExcludeGui and d:IsDescendantOf(Dex.ExcludeGui))
+                end)
+                if okX and hidden then match = false end
+            end
+            if match then
+                searchTotal += 1
+                if #rows < 1500 then
+                    local parentName = "?"
+                    pcall(function() parentName = d.Parent.Name end)
+                    rows[#rows + 1] = { inst = d, depth = 0, kids = false, open = false, hint = parentName }
+                end
+            end
+            if i % 2000 == 0 then
+                task.wait()
+                if token ~= searchToken then return end
+            end
+        end
+        table.sort(rows, function(a, b) return a.inst.Name:lower() < b.inst.Name:lower() end)
+        flat = rows
+        if R.tree then renderTree(); updateStatus() end
+    end)
+end
+
+local function makeRow()
+    local btn = mk("TextButton", {
+        Text = "", AutoButtonColor = false, BackgroundColor3 = C.bg2, BackgroundTransparency = 1,
+        Size = UDim2.new(1, -8, 0, 22), Parent = R.tree,
+    })
+    corner(btn, 6)
+    local row = { btn = btn }
+    row.chev = label({
+        Class = "TextButton", Text = "›", Font = Enum.Font.BuilderSansBold, TextSize = 15,
+        TextColor3 = C.faint, TextXAlignment = Enum.TextXAlignment.Center, AutoButtonColor = false,
+        Size = UDim2.fromOffset(16, 22), Parent = btn,
+    })
+    row.badge = label({
+        Text = "", Font = Enum.Font.BuilderSansBold, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Center,
+        AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(22, 16), Parent = btn,
+    })
+    row.name = label({
+        Text = "", TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd,
+        Size = UDim2.new(1, -120, 1, 0), Parent = btn,
+    })
+    row.meta = label({
+        Text = "", TextSize = 11, TextColor3 = C.faint, TextXAlignment = Enum.TextXAlignment.Right,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0),
+        Size = UDim2.new(0, 84, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, Parent = btn,
+    })
+    btn.MouseEnter:Connect(function()
+        row.hover = true
+        local e = flat[row.idx]
+        if e and e.inst ~= Dex.Selected then btn.BackgroundTransparency = 0 end
+    end)
+    btn.MouseLeave:Connect(function()
+        row.hover = false
+        local e = flat[row.idx]
+        if e and e.inst ~= Dex.Selected then btn.BackgroundTransparency = 1 end
+    end)
+    local lastClick = 0
+    local function toggleOpen()
+        local e = flat[row.idx]
+        if e and e.kids then
+            Dex.Expanded[e.inst] = not e.open
+            rebuild()
+        end
+    end
+    row.chev.MouseButton1Click:Connect(toggleOpen)
+    btn.MouseButton1Click:Connect(function()
+        local e = flat[row.idx]
+        if not e then return end
+        local now = os.clock()
+        if now - lastClick < 0.32 and Dex.Selected == e.inst then toggleOpen() end
+        lastClick = now
+        selectInst(e.inst)
+    end)
+    return row
+end
+
+renderTree = function()
+    local tree = R.tree
+    if not tree then return end
+    tree.CanvasSize = UDim2.fromOffset(0, #flat * 24 + 8)
+    local first = math.max(1, math.floor(tree.CanvasPosition.Y / 24) + 1)
+    local count = math.ceil(tree.AbsoluteSize.Y / 24) + 2
+    while #rowPool < count do rowPool[#rowPool + 1] = makeRow() end
+    for i, row in ipairs(rowPool) do
+        local idx = first + i - 1
+        local e = flat[idx]
+        row.idx = idx
+        if e and i <= count then
+            row.btn.Visible = true
+            row.btn.Position = UDim2.fromOffset(4, 4 + (idx - 1) * 24)
+            local x = 6 + e.depth * 14
+            row.chev.Position = UDim2.fromOffset(x, 0)
+            row.chev.Visible = e.kids
+            row.chev.Rotation = e.open and 90 or 0
+            row.badge.Position = UDim2.new(0, x + 18, 0.5, 0)
+            local tag, col = tagOf(e.inst)
+            row.badge.Text = tag
+            row.badge.TextColor3 = col
+            row.name.Position = UDim2.fromOffset(x + 44, 0)
+            row.name.Size = UDim2.new(1, -(x + 44 + 92), 1, 0)
+            local okN, n = pcall(function() return e.inst.Name end)
+            row.name.Text = okN and n or "?"
+            row.name.TextColor3 = (e.inst == Dex.Selected or (e.depth == 0 and not e.hint)) and C.text or Color3.fromRGB(200, 198, 212)
+            local okC, cn = pcall(function() return e.inst.ClassName end)
+            row.meta.Text = e.hint and ("in " .. e.hint) or (okC and cn or "")
+            if e.inst == Dex.Selected then
+                row.btn.BackgroundColor3 = C.bg3
+                row.btn.BackgroundTransparency = 0
+            elseif row.hover then
+                row.btn.BackgroundColor3 = C.bg2
+                row.btn.BackgroundTransparency = 0
+            else
+                row.btn.BackgroundTransparency = 1
+            end
+        else
+            row.btn.Visible = false
+        end
+    end
+end
+
+local function setSelectionBox(inst)
+    if selBox then selBox.Adornee = nil end
+    if not inst or not isSpatial(inst) then return end
+    if not selBox then
+        selBox = mk("SelectionBox", {
+            LineThickness = 0.025, Color3 = C.accent, SurfaceColor3 = C.accent,
+            SurfaceTransparency = 0.92, Transparency = 0.1, Parent = U.guiParent(),
+        })
+    end
+    selBox.Adornee = inst
+end
+
+local function makeCell(parent, order, name, getter, setter, readonly)
+    local row = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 27), LayoutOrder = order, Parent = parent })
+    mk("Frame", {
+        BackgroundColor3 = C.line, BackgroundTransparency = 0.55, AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 1), Parent = row,
+    })
+    label({ Text = name, TextColor3 = C.dim, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.fromOffset(2, 0), Size = UDim2.new(0.42, -10, 1, 0), Parent = row })
+    local holder = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(0.58, 0, 1, 0), Position = UDim2.fromScale(0.42, 0), Parent = row })
+    local ok, value = pcall(getter)
+    if not ok then value = nil end
+    local kind = typeof(value)
+    local cell = { getter = getter, last = fmtVal(value) }
+    if kind == "boolean" and not readonly then
+        local btn = mk("TextButton", {
+            Text = "", AutoButtonColor = false, Size = UDim2.fromOffset(30, 16),
+            AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 2, 0.5, 0),
+            BackgroundColor3 = value and C.accent or C.bg3, Parent = holder,
+        })
+        corner(btn, 8)
+        local knob = mk("Frame", {
+            Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0, 0.5),
+            Position = UDim2.new(0, value and 16 or 2, 0.5, 0), BackgroundColor3 = Color3.new(1, 1, 1), Parent = btn,
+        })
+        corner(knob, 6)
+        local function paint(v)
+            U.tween(btn, 0.18, { BackgroundColor3 = v and C.accent or C.bg3 })
+            U.tween(knob, 0.18, { Position = UDim2.new(0, v and 16 or 2, 0.5, 0) })
+        end
+        btn.MouseButton1Click:Connect(function()
+            local okSet = pcall(setter, not getter())
+            paint(getter())
+            if not okSet then toast(L("err"), "error") end
+        end)
+        cell.update = paint
+        return cell
+    end
+    if kind == "Instance" then
+        local btn = label({
+            Class = "TextButton", Text = value.Name, TextColor3 = C.accent, Font = Enum.Font.Code,
+            TextSize = 12, AutoButtonColor = false, TextTruncate = Enum.TextTruncate.AtEnd,
+            Size = UDim2.new(1, -4, 1, 0), Parent = holder,
+        })
+        btn.MouseButton1Click:Connect(function()
+            local v = getter()
+            if typeof(v) == "Instance" then Dex.reveal(v) end
+        end)
+        cell.update = function(v) btn.Text = typeof(v) == "Instance" and v.Name or "nil" end
+        return cell
+    end
+    local inset = 0
+    local dot = nil
+    if kind == "Color3" or kind == "BrickColor" then
+        dot = mk("Frame", {
+            Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0, 0.5),
+            Position = UDim2.new(0, 2, 0.5, 0),
+            BackgroundColor3 = kind == "Color3" and value or value.Color, Parent = holder,
+        })
+        corner(dot, 3)
+        inset = 20
+    end
+    local editable = EDITABLE[kind] and not readonly
+    local box = label({
+        Class = "TextBox", Text = fmtVal(value), Font = Enum.Font.Code, TextSize = 12,
+        ClearTextOnFocus = false, TextEditable = editable, TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundColor3 = C.bg2, BackgroundTransparency = 1,
+        Size = UDim2.new(1, -inset - 4, 1, -6), Position = UDim2.new(0, inset, 0, 3), Parent = holder,
+    })
+    corner(box, 5)
+    pad(box, 6, 6, 0, 0)
+    local boxStroke = stroke(box, C.accent, 1)
+    box.Focused:Connect(function()
+        if not editable then box:ReleaseFocus(); return end
+        cell.editing = true
+        box.BackgroundTransparency = 0
+        boxStroke.Transparency = 0.2
+    end)
+    box.FocusLost:Connect(function(enter)
+        cell.editing = false
+        box.BackgroundTransparency = 1
+        boxStroke.Transparency = 1
+        if editable and enter then
+            local okSet, err = pcall(function() setter(parseVal(getter(), box.Text)) end)
+            if not okSet then
+                toast(L("set_fail", tostring(err):gsub("^.-:%d+: ", "")), "error")
+            end
+        end
+        box.Text = fmtVal(getter())
+        cell.last = box.Text
+    end)
+    cell.update = function(v)
+        if cell.editing then return end
+        box.Text = fmtVal(v)
+        if dot then
+            pcall(function() dot.BackgroundColor3 = typeof(v) == "Color3" and v or v.Color end)
+        end
+    end
+    return cell
+end
+
+showProps = function()
+    if not R.propList then return end
+    clearList(R.propList)
+    propCells = {}
+    local inst = Dex.Selected
+    if not inst then return end
+    local order = 0
+    for _, prop in ipairs(PROP_LIST) do
+        local ok, v = pcall(function() return inst[prop] end)
+        if ok and (v ~= nil or prop == "Parent") then
+            order += 1
+            local cell = makeCell(R.propList, order, prop, function()
+                local ok2, r = pcall(function() return inst[prop] end)
+                return ok2 and r or nil
+            end, function(nv) inst[prop] = nv end, READONLY_PROP[prop])
+            propCells[#propCells + 1] = cell
+        end
+    end
+    R.propList.CanvasPosition = Vector2.zero
+end
+
+showAttrs = function()
+    if not R.attrList then return end
+    clearList(R.attrList)
+    local inst = Dex.Selected
+    local ok, attrs = pcall(function() return inst and inst:GetAttributes() end)
+    local names = {}
+    if ok and type(attrs) == "table" then
+        for k in pairs(attrs) do names[#names + 1] = k end
+    end
+    table.sort(names)
+    R.attrEmpty.Visible = #names == 0
+    for i, name in ipairs(names) do
+        makeCell(R.attrList, i, name, function() return inst:GetAttribute(name) end,
+            function(v) inst:SetAttribute(name, v) end, false)
+    end
+end
+
+showSource = function()
+    if not R.srcList then return end
+    clearList(R.srcList)
+    local inst = Dex.Selected
+    local isLua = false
+    pcall(function() isLua = inst:IsA("LuaSourceContainer") end)
+    R.srcEmpty.Visible = not isLua
+    R.srcBar.Visible = isLua
+    R.srcText = nil
+    if not isLua then return end
+    R.srcInfo.Text = L("decompiling")
+    task.spawn(function()
+        local src, how = D.readSource(inst)
+        if Dex.Selected ~= inst or Dex.Dead then return end
+        if not src then
+            R.srcInfo.Text = L("src_none")
+            return
+        end
+        R.srcText = src
+        local lines = splitLines(src)
+        R.srcInfo.Text = L("src_info", U.commas(#lines), how)
+        local pending = Dex.PendingLine
+        Dex.PendingLine = nil
+        local first = 1
+        if pending and pending > 6000 then first = math.max(1, pending - 3000) end
+        local last = math.min(#lines, first + 5999)
+        local chunkIndex = 0
+        local pos = first
+        while pos <= last do
+            if Dex.Selected ~= inst or Dex.Dead then return end
+            local hi = math.min(pos + 199, last)
+            chunkIndex += 1
+            local nums, code = {}, {}
+            for i = pos, hi do
+                nums[#nums + 1] = tostring(i)
+                code[#code + 1] = lines[i]
+            end
+            local chunk = mk("Frame", {
+                BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.XY,
+                Size = UDim2.fromOffset(0, 0), LayoutOrder = chunkIndex, Parent = R.srcList,
+            })
+            local marker = nil
+            if pending and pos <= pending and pending <= hi then
+                marker = mk("Frame", {
+                    BackgroundColor3 = C.accent, BackgroundTransparency = 0.86,
+                    Size = UDim2.fromOffset(4000, 14), Position = UDim2.fromOffset(-6, 0),
+                    ZIndex = 1, Parent = chunk,
+                })
+            end
+            label({
+                Text = table.concat(nums, "\n"), Font = Enum.Font.Code, TextSize = 12,
+                TextColor3 = C.faint, TextXAlignment = Enum.TextXAlignment.Right,
+                TextYAlignment = Enum.TextYAlignment.Top, LineHeight = 1.15,
+                AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.fromOffset(44, 0),
+                ZIndex = 2, Parent = chunk,
+            })
+            local codeLabel = label({
+                Text = table.concat(code, "\n"), Font = Enum.Font.Code, TextSize = 12,
+                TextColor3 = Color3.fromRGB(206, 204, 218), TextYAlignment = Enum.TextYAlignment.Top,
+                LineHeight = 1.15, AutomaticSize = Enum.AutomaticSize.XY,
+                Position = UDim2.fromOffset(56, 0), Size = UDim2.fromOffset(0, 0),
+                ZIndex = 2, Parent = chunk,
+            })
+            if marker then
+                local lineOffset = pending - pos
+                local lineCount = hi - pos + 1
+                task.defer(function()
+                    task.wait()
+                    local lh = codeLabel.TextBounds.Y / math.max(1, lineCount)
+                    if lh <= 0 then lh = 13.8 end
+                    marker.Size = UDim2.fromOffset(4000, lh)
+                    marker.Position = UDim2.fromOffset(-6, lineOffset * lh)
+                    local scale = R.scale.Scale
+                    R.srcList.CanvasPosition = Vector2.new(0, math.max(0,
+                        (chunk.AbsolutePosition.Y - R.srcList.AbsolutePosition.Y) / scale
+                        + R.srcList.CanvasPosition.Y + lineOffset * lh - 80))
+                end)
+            end
+            pos = hi + 1
+            if chunkIndex % 4 == 0 then task.wait() end
+        end
+        if last < #lines then
+            label({
+                Text = L("src_cut", U.commas(#lines - last)), TextColor3 = C.warn, TextSize = 12,
+                Size = UDim2.new(1, 0, 0, 24), LayoutOrder = 99999, Parent = R.srcList,
+            })
+        end
+    end)
+end
+
+local function parseArgs()
+    local text = R.argBox and R.argBox.Text or ""
+    if text:match("^%s*$") then return table.pack() end
+    local fn, err = compile("return " .. text)
+    if not fn then error(err) end
+    return table.pack(fn())
+end
+
+local function actionBtn(parent, order, text, danger, fn)
+    local btn = mk("TextButton", {
+        Text = "", AutoButtonColor = false, BackgroundColor3 = danger and C.bad or C.bg2,
+        BackgroundTransparency = danger and 0.85 or 0, AutomaticSize = Enum.AutomaticSize.X,
+        Size = UDim2.fromOffset(0, 28), LayoutOrder = order, Parent = parent,
+    })
+    corner(btn, 7)
+    pad(btn, 10, 10, 0, 0)
+    local lbl = label({
+        Text = text, Font = Enum.Font.BuilderSansMedium, TextSize = 12,
+        TextColor3 = danger and C.bad or C.text, AutomaticSize = Enum.AutomaticSize.X,
+        Size = UDim2.fromOffset(0, 28), Parent = btn,
+    })
+    btn.MouseEnter:Connect(function() U.tween(btn, 0.12, { BackgroundColor3 = danger and C.bad or C.bg3 }) end)
+    btn.MouseLeave:Connect(function() U.tween(btn, 0.15, { BackgroundColor3 = danger and C.bad or C.bg2 }) end)
+    local armed = false
+    btn.MouseButton1Click:Connect(function()
+        if danger and not armed then
+            armed = true
+            lbl.Text = L("confirm")
+            return
+        end
+        local ok, result = pcall(fn)
+        if ok then
+            toast(L(result or "done"), "success")
+        else
+            toast(L("err") .. ": " .. tostring(result):gsub("^.-:%d+: ", ""), "error")
+        end
+        renderTree()
+    end)
+    return btn
+end
+
+rebuildActions = function()
+    if not R.actions then return end
+    clearList(R.actions)
+    local inst = Dex.Selected
+    if not inst then return end
+    local order = 0
+    local function nextOrder() order += 1; return order end
+    local isRemote = inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") or inst:IsA("BindableEvent")
+    local isFunc = inst:IsA("RemoteFunction") or inst:IsA("BindableFunction")
+    if isRemote or isFunc then
+        local bar = mk("Frame", { BackgroundColor3 = C.bg2, Size = UDim2.new(1, 0, 0, 32), LayoutOrder = nextOrder(), Parent = R.actions })
+        corner(bar, 8)
+        label({ Text = L("args"), TextColor3 = C.faint, Font = Enum.Font.BuilderSansBold, TextSize = 11, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 80, 1, 0), Parent = bar })
+        R.argBox = label({
+            Class = "TextBox", Text = Dex.ArgText or "", PlaceholderText = "1, \"text\", true",
+            PlaceholderColor3 = C.faint, Font = Enum.Font.Code, TextSize = 12, ClearTextOnFocus = false,
+            Position = UDim2.fromOffset(92, 0), Size = UDim2.new(1, -104, 1, 0), Parent = bar,
+        })
+        R.argBox:GetPropertyChangedSignal("Text"):Connect(function() Dex.ArgText = R.argBox.Text end)
+    else
+        R.argBox = nil
+    end
+    if isRemote then
+        actionBtn(R.actions, nextOrder(), L("b_fire"), false, function()
+            local args = parseArgs()
+            if inst:IsA("BindableEvent") then
+                inst:Fire(table.unpack(args, 1, args.n))
+            else
+                inst:FireServer(table.unpack(args, 1, args.n))
+            end
+            logAdd("Fire " .. inst.Name .. "(" .. argsLua(args) .. ")", "success")
+            return "fired"
+        end)
+    end
+    if isFunc then
+        actionBtn(R.actions, nextOrder(), L("b_invoke"), false, function()
+            local args = parseArgs()
+            task.spawn(function()
+                local r = table.pack(pcall(function()
+                    if inst:IsA("BindableFunction") then
+                        return inst:Invoke(table.unpack(args, 1, args.n))
+                    end
+                    return inst:InvokeServer(table.unpack(args, 1, args.n))
+                end))
+                if r[1] then
+                    logAdd("Invoke " .. inst.Name .. " -> " .. argsLua(table.pack(select(2, table.unpack(r, 1, r.n)))), "success")
+                else
+                    logAdd("Invoke " .. inst.Name .. " failed: " .. tostring(r[2]), "error")
+                end
+            end)
+            return "invoked"
+        end)
+    end
+    if isSpatial(inst) then
+        actionBtn(R.actions, nextOrder(), L("b_tp"), false, function()
+            local root, cf = U.hrp(), pivotOf(inst)
+            if root and cf then root.CFrame = cf + Vector3.new(0, 4, 0) end
+            return "tp"
+        end)
+        actionBtn(R.actions, nextOrder(), L("b_bring"), false, function()
+            local root = U.hrp()
+            if not root then return "err" end
+            local cf = root.CFrame * CFrame.new(0, 0, -6)
+            if inst:IsA("BasePart") then inst.CFrame = cf else inst:PivotTo(cf) end
+            return "moved"
+        end)
+        actionBtn(R.actions, nextOrder(), L("b_view"), false, function()
+            local cam = workspace.CurrentCamera
+            if viewing == inst then
+                cam.CameraSubject = U.hum()
+                viewing = nil
+                return "unview"
+            end
+            local part = inst:IsA("BasePart") and inst or (inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true))
+            cam.CameraSubject = part
+            viewing = inst
+            return "view"
+        end)
+        actionBtn(R.actions, nextOrder(), L("b_hl"), false, function()
+            if not Dex.Highlights[inst] then
+                Dex.Highlights[inst] = mk("Highlight", {
+                    FillColor = C.accent, FillTransparency = 0.7, OutlineColor = Color3.new(1, 1, 1),
+                    Adornee = inst, Parent = U.guiParent(),
+                })
+                return "hl"
+            end
+            pcall(function() Dex.Highlights[inst]:Destroy() end)
+            Dex.Highlights[inst] = nil
+            return "unhl"
+        end)
+    end
+    if isPart(inst) then
+        actionBtn(R.actions, nextOrder(), L("b_anchor"), false, function()
+            inst.Anchored = not inst.Anchored
+            return inst.Anchored and "anchored" or "unanchored"
+        end)
+        actionBtn(R.actions, nextOrder(), L("b_collide"), false, function()
+            inst.CanCollide = not inst.CanCollide
+            return inst.CanCollide and "col_on" or "col_off"
+        end)
+    end
+    actionBtn(R.actions, nextOrder(), L("b_watch"), false, function()
+        local w = Dex.Watchers[inst]
+        if not w then
+            Dex.Watchers[inst] = inst.Changed:Connect(function(prop)
+                local ok, v = pcall(function() return inst[prop] end)
+                logAdd(inst.Name .. "." .. tostring(prop) .. " = " .. (ok and fmtVal(v) or "?"), "info")
+            end)
+            updateStatus()
+            return "watch"
+        end
+        w:Disconnect()
+        Dex.Watchers[inst] = nil
+        updateStatus()
+        return "unwatch"
+    end)
+    actionBtn(R.actions, nextOrder(), L("b_clone"), false, function()
+        local clone = inst:Clone()
+        clone.Parent = inst.Parent
+        Dex.reveal(clone)
+        return "cloned"
+    end)
+    actionBtn(R.actions, nextOrder(), L("b_path"), false, function()
+        U.clipboard(fullName(inst))
+        return "copied"
+    end)
+    actionBtn(R.actions, nextOrder(), L("b_delete"), true, function()
+        local parent = inst.Parent
+        inst:Destroy()
+        Dex.Selected = nil
+        setSelectionBox(nil)
+        rebuild()
+        if parent then Dex.reveal(parent) end
+        return "deleted"
+    end)
+end
+
+setTab = function(tab)
+    R.tab = tab
+    for k, frame in pairs(R.tabs) do frame.Visible = k == tab end
+    for k, btn in pairs(R.tabBtns) do
+        btn.TextColor3 = k == tab and C.text or C.faint
+    end
+    if tab == "src" then showSource() end
+end
+
+selectInst = function(inst)
+    Dex.Selected = inst
+    setSelectionBox(inst)
+    if R.headName then
+        local okN, n = pcall(function() return inst.Name end)
+        local okC, c = pcall(function() return inst.ClassName end)
+        R.headName.Text = okN and n or "?"
+        R.headClass.Text = okC and c or "?"
+        R.headPath.Text = fullName(inst)
+    end
+    renderTree()
+    showProps()
+    showAttrs()
+    rebuildActions()
+    if R.tab == "src" then showSource() end
+    if Dex.onSelect then pcall(Dex.onSelect, inst) end
+end
+
+local function rowIndex(inst)
+    for i, e in ipairs(flat) do
+        if e.inst == inst then return i end
+    end
+    return nil
+end
+local function scrollTo(index)
+    if not R.tree or not index then return end
+    local y = (index - 1) * 24
+    local view = R.tree.CanvasPosition.Y
+    local h = R.tree.AbsoluteSize.Y
+    if y < view then
+        R.tree.CanvasPosition = Vector2.new(0, y)
+    elseif view + h - 8 < y + 24 then
+        R.tree.CanvasPosition = Vector2.new(0, y + 24 - h + 12)
+    end
+end
+
+function Dex.reveal(inst)
+    if not inst then return end
+    if Dex.Query ~= "" or Dex.Filter ~= "All" then
+        Dex.Query = ""
+        Dex.Filter = "All"
+        if R.search then R.search.Text = "" end
+        if R.setChip then R.setChip("All") end
+    end
+    local p = inst.Parent
+    while p and p ~= game do
+        Dex.Expanded[p] = true
+        p = p.Parent
+    end
+    rebuild()
+    selectInst(inst)
+    task.defer(function() scrollTo(rowIndex(inst)) end)
+end
+
+function Dex.openSource(inst, line)
+    if not inst then return end
+    Dex.open(true)
+    Dex.PendingLine = line
+    Dex.reveal(inst)
+    setTab("src")
+end
+
+----------------------------------------------------------------
+-- explorer window construction
+----------------------------------------------------------------
+local buildDex
+buildDex = function()
+    if Dex.Gui then return end
+    local parent = U.guiParent()
+    local old = parent:FindFirstChild("ArkExplorer")
+    if old then old:Destroy() end
+    local gui = mk("ScreenGui", {
+        Name = "ArkExplorer", ResetOnSpawn = false, IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 9000,
+        Enabled = false, Parent = parent,
+    })
+    Dex.Gui = gui
+    local frame = mk("Frame", {
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(900, 580), Parent = gui,
+    })
+    R.frame = frame
+    R.scale = mk("UIScale", { Scale = 1, Parent = frame })
+    local win = mk("Frame", { BackgroundColor3 = C.bg0, Size = UDim2.fromScale(1, 1), ClipsDescendants = true, Parent = frame })
+    corner(win, 14)
+    stroke(win, Color3.new(1, 1, 1), 0.95)
+    local hovering = false
+    win.MouseEnter:Connect(function() hovering = true end)
+    win.MouseLeave:Connect(function() hovering = false end)
+
+    -- header
+    local header = mk("Frame", { BackgroundColor3 = C.bg1, BackgroundTransparency = 0.35, Size = UDim2.new(1, 0, 0, 44), Parent = win })
+    mk("Frame", { BackgroundColor3 = C.line, BackgroundTransparency = 0.2, AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 1), Parent = header })
+    R.title = label({ Text = L("dex_title"), Font = Enum.Font.BuilderSansBold, TextSize = 14, Position = UDim2.fromOffset(16, 0), Size = UDim2.new(0, 200, 1, 0), Parent = header })
+    local function headerBtn(key, x, fn)
+        local btn = label({
+            Class = "TextButton", Text = L(key), Font = Enum.Font.BuilderSansMedium, TextSize = 12,
+            TextColor3 = C.dim, AutoButtonColor = false, BackgroundColor3 = C.bg2, BackgroundTransparency = 1,
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, x, 0.5, 0),
+            Size = UDim2.fromOffset(key == "b_close" and 30 or 64, 26),
+            TextXAlignment = Enum.TextXAlignment.Center, Parent = header,
+        })
+        corner(btn, 6)
+        btn.MouseEnter:Connect(function() U.tween(btn, 0.12, { BackgroundTransparency = 0, TextColor3 = C.text }) end)
+        btn.MouseLeave:Connect(function() U.tween(btn, 0.15, { BackgroundTransparency = 1, TextColor3 = C.dim }) end)
+        btn.MouseButton1Click:Connect(fn)
+        return btn
+    end
+    R.btnClose = headerBtn("b_close", -8, function() Dex.open(false) end)
+    R.btnLive = headerBtn("b_live", -46, function()
+        Dex.Live = not Dex.Live
+        R.btnLive.TextColor3 = Dex.Live and C.accent or C.dim
+    end)
+    R.btnRefresh = headerBtn("b_refresh", -118, function() rebuild(); toast(L("refreshed")) end)
+    R.btnPick = headerBtn("b_pick", -190, function() Dex.setPicking(not Dex.Picking) end)
+
+    -- drag
+    local dragging, dragStart, frameStart = false, nil, nil
+    header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            frameStart = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset)
+        end
+    end)
+    dadd(UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+    dadd(UIS.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+        local p = frameStart + d
+        frame.Position = UDim2.new(0.5, math.floor(p.X + 0.5), 0.5, math.floor(p.Y + 0.5))
+    end))
+
+    -- left panel: search + chips + tree
+    local left = mk("Frame", { BackgroundColor3 = C.bg1, BackgroundTransparency = 0.12, Position = UDim2.fromOffset(12, 56), Size = UDim2.new(0, 272, 1, -100), Parent = win })
+    corner(left, 12)
+    stroke(left, Color3.new(1, 1, 1), 0.95)
+    local inner = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 10), Size = UDim2.new(1, -20, 1, -16), Parent = left })
+    local searchBar = mk("Frame", { BackgroundColor3 = C.bg2, Size = UDim2.new(1, 0, 0, 32), Parent = inner })
+    corner(searchBar, 8)
+    R.search = label({
+        Class = "TextBox", Text = "", PlaceholderText = L("search_ph"), PlaceholderColor3 = C.faint,
+        ClearTextOnFocus = false, TextSize = 13, Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -20, 1, 0), Parent = searchBar,
+    })
+    local searchTick = 0
+    R.search:GetPropertyChangedSignal("Text"):Connect(function()
+        searchTick += 1
+        local tick = searchTick
+        task.delay(0.35, function()
+            if tick ~= searchTick then return end
+            Dex.Query = R.search.Text:match("^%s*(.-)%s*$")
+            rebuild()
+        end)
+    end)
+    local chipRow = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 0, 24), Parent = inner })
+    mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = chipRow })
+    local chips = {}
+    local chipDefs = {
+        { "All", "chip_all" }, { "Parts", "chip_parts" }, { "Models", "chip_models" },
+        { "Scripts", "chip_scripts" }, { "Remotes", "chip_remotes" }, { "GUI", "chip_gui" },
+    }
+    R.setChip = function(filter)
+        Dex.Filter = filter
+        for k, btn in pairs(chips) do
+            btn.TextColor3 = k == filter and C.text or C.faint
+            btn.BackgroundTransparency = k == filter and 0 or 1
+        end
+    end
+    R.chipBtns = {}
+    for i, def in ipairs(chipDefs) do
+        local btn = label({
+            Class = "TextButton", Text = L(def[2]), Font = Enum.Font.BuilderSansMedium, TextSize = 11,
+            TextColor3 = C.faint, AutoButtonColor = false, BackgroundColor3 = C.bg2, BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Center, AutomaticSize = Enum.AutomaticSize.X,
+            Size = UDim2.fromOffset(0, 24), LayoutOrder = i, Parent = chipRow,
+        })
+        corner(btn, 6)
+        pad(btn, 8, 8, 0, 0)
+        chips[def[1]] = btn
+        R.chipBtns[def[1]] = { btn = btn, key = def[2] }
+        btn.MouseButton1Click:Connect(function()
+            R.setChip(def[1])
+            rebuild()
+        end)
+    end
+    R.setChip("All")
+    R.tree = mk("ScrollingFrame", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(-6, 72), Size = UDim2.new(1, 12, 1, -72),
+        CanvasSize = UDim2.new(), ScrollBarThickness = 2, ScrollBarImageColor3 = C.line,
+        ScrollingDirection = Enum.ScrollingDirection.Y, Parent = inner,
+    })
+    R.tree:GetPropertyChangedSignal("CanvasPosition"):Connect(renderTree)
+    R.tree:GetPropertyChangedSignal("AbsoluteSize"):Connect(renderTree)
+
+    -- right panel
+    local right = mk("Frame", { BackgroundColor3 = C.bg1, BackgroundTransparency = 0.12, Position = UDim2.fromOffset(292, 56), Size = UDim2.new(1, -304, 1, -100), Parent = win })
+    corner(right, 12)
+    stroke(right, Color3.new(1, 1, 1), 0.95)
+    local body = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(16, 14), Size = UDim2.new(1, -32, 1, -24), Parent = right })
+
+    R.headName = label({ Text = L("none_sel"), Font = Enum.Font.BuilderSansBold, TextSize = 16, TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.new(1, -120, 0, 22), Parent = body })
+    R.headClass = label({ Text = "", Font = Enum.Font.Code, TextSize = 11, TextColor3 = C.dim, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 4), Size = UDim2.fromOffset(110, 16), TextXAlignment = Enum.TextXAlignment.Right, Parent = body })
+    R.headPath = label({
+        Class = "TextButton", Text = "", AutoButtonColor = false, Font = Enum.Font.Code, TextSize = 11,
+        TextColor3 = Color3.fromRGB(196, 160, 255), TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 0, 14), Parent = body,
+    })
+    R.headPath.MouseButton1Click:Connect(function()
+        if Dex.Selected then
+            U.clipboard(fullName(Dex.Selected))
+            toast(L("copied"))
+        end
+    end)
+
+    local tabRow = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 50), Size = UDim2.new(1, 0, 0, 28), Parent = body })
+    mk("Frame", { BackgroundColor3 = C.line, BackgroundTransparency = 0.5, Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), Parent = tabRow })
+    mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 18), SortOrder = Enum.SortOrder.LayoutOrder, Parent = tabRow })
+    R.tabs, R.tabBtns = {}, {}
+    local content = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 84), Size = UDim2.new(1, 0, 1, -84), ClipsDescendants = true, Parent = body })
+    R.content = content
+    for i, def in ipairs({ { "props", "t_props" }, { "attrs", "t_attrs" }, { "src", "t_src" }, { "log", "t_log" } }) do
+        local btn = label({
+            Class = "TextButton", Text = L(def[2]), Font = Enum.Font.BuilderSansBold, TextSize = 12,
+            TextColor3 = C.faint, AutoButtonColor = false, AutomaticSize = Enum.AutomaticSize.X,
+            Size = UDim2.fromOffset(0, 28), LayoutOrder = i, Parent = tabRow,
+        })
+        R.tabBtns[def[1]] = btn
+        btn.MouseButton1Click:Connect(function() setTab(def[1]) end)
+        R.tabs[def[1]] = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Visible = false, Parent = content })
+    end
+    R.tabBtnDefs = { props = "t_props", attrs = "t_attrs", src = "t_src", log = "t_log" }
+
+    R.propList = scrollList(R.tabs.props)
+    R.attrList = scrollList(R.tabs.attrs)
+    R.attrEmpty = label({ Text = L("no_attr"), TextColor3 = C.faint, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1), Parent = R.tabs.attrs })
+
+    R.srcEmpty = label({ Text = L("no_src"), TextColor3 = C.faint, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1), Parent = R.tabs.src })
+    R.srcBar = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 32), Visible = false, Parent = R.tabs.src })
+    R.srcInfo = label({ Text = "", TextColor3 = C.dim, TextSize = 12, Position = UDim2.fromOffset(4, 0), Size = UDim2.new(1, -180, 1, 0), Parent = R.srcBar })
+    local function srcBtn(key, x, fn)
+        local btn = label({
+            Class = "TextButton", Text = L(key), Font = Enum.Font.BuilderSansMedium, TextSize = 11,
+            AutoButtonColor = false, BackgroundColor3 = C.bg2, TextXAlignment = Enum.TextXAlignment.Center,
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, x, 0.5, 0),
+            Size = UDim2.fromOffset(76, 24), Parent = R.srcBar,
+        })
+        corner(btn, 6)
+        btn.MouseButton1Click:Connect(fn)
+        return btn
+    end
+    R.srcCopy = srcBtn("b_copy", -84, function()
+        if R.srcText then U.clipboard(R.srcText); toast(L("copied")) end
+    end)
+    R.srcSave = srcBtn("b_save", 0, function()
+        if not R.srcText or not Dex.Selected then return end
+        U.folder("ArkHub_service")
+        local path = "ArkHub_service/" .. U.safe(Dex.Selected.Name) .. "_" .. os.date("%H%M%S") .. ".lua"
+        local ok = U.write(path, R.srcText)
+        toast(ok and L("saved_to", path) or L("nowrite"), ok and "success" or "error")
+    end)
+    R.srcList = mk("ScrollingFrame", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 1, -36),
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.XY,
+        ScrollingDirection = Enum.ScrollingDirection.XY, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.line, Parent = R.tabs.src,
+    })
+    pad(R.srcList, 6, 12, 4, 12)
+    mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = R.srcList })
+
+    R.logList = scrollList(R.tabs.log)
+    R.logList.Size = UDim2.new(1, 0, 1, -32)
+    R.logList.Position = UDim2.fromOffset(0, 32)
+    R.logEmpty = label({ Text = L("log_empty"), TextColor3 = C.faint, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1), Parent = R.tabs.log })
+    R.logClear = label({
+        Class = "TextButton", Text = L("b_clear"), Font = Enum.Font.BuilderSansMedium, TextSize = 11,
+        AutoButtonColor = false, BackgroundColor3 = C.bg2, TextXAlignment = Enum.TextXAlignment.Center,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 2),
+        Size = UDim2.fromOffset(64, 24), Parent = R.tabs.log,
+    })
+    corner(R.logClear, 6)
+    R.logClear.MouseButton1Click:Connect(function()
+        clearList(R.logList)
+        logCount = 0
+        R.logEmpty.Visible = true
+    end)
+
+    R.actions = mk("Frame", {
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1),
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = body,
+    })
+    local actionLayout = mk("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
+        SortOrder = Enum.SortOrder.LayoutOrder, Parent = R.actions,
+    })
+    pcall(function() actionLayout.Wraps = true end)
+    R.actions:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+        local h = R.actions.AbsoluteSize.Y / R.scale.Scale
+        R.content.Size = UDim2.new(1, 0, 1, -84 - (h > 0 and h + 10 or 0))
+    end)
+
+    -- status + toast
+    local footer = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 26), Parent = win })
+    R.status = label({ Text = "", TextSize = 11, TextColor3 = C.faint, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.5, 0, 1, 0), Parent = footer })
+    R.toastDot = mk("Frame", { BackgroundColor3 = C.good, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0.55, 0, 0.5, 0), Size = UDim2.fromOffset(6, 6), BackgroundTransparency = 1, Parent = footer })
+    corner(R.toastDot, 3)
+    R.toast = label({ Text = "", Font = Enum.Font.BuilderSansMedium, TextSize = 11, Position = UDim2.new(0.55, 12, 0, 0), Size = UDim2.new(0.45, -20, 1, 0), TextTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd, Parent = footer })
+
+    -- pick mode
+    R.banner = mk("Frame", {
+        BackgroundColor3 = C.bg2, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 24),
+        Size = UDim2.fromOffset(460, 34), Visible = false, Parent = gui,
+    })
+    corner(R.banner, 17)
+    R.bannerText = label({ Text = L("pick_banner"), Font = Enum.Font.BuilderSansMedium, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1), Parent = R.banner })
+    R.pickHighlight = mk("Highlight", {
+        FillColor = C.accent, FillTransparency = 0.75, OutlineColor = C.accent,
+        DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Enabled = false, Parent = gui,
+    })
+    local function pickRay(pos)
+        local cam = workspace.CurrentCamera
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = LP.Character and { LP.Character } or {}
+        local ok, result = pcall(function()
+            local ray = cam:ViewportPointToRay(pos.X, pos.Y)
+            return workspace:Raycast(ray.Origin, ray.Direction * 5000, params)
+        end)
+        return ok and result and result.Instance or nil
+    end
+    local function modelOf(part)
+        if not part or not part:IsA("BasePart") then return part end
+        local p = part.Parent
+        while p and p ~= workspace and p ~= game do
+            if p:IsA("Model") and p:FindFirstChildOfClass("Humanoid") then return p end
+            p = p.Parent
+        end
+        return part
+    end
+    function Dex.setPicking(on)
+        Dex.Picking = on == true
+        frame.Visible = not Dex.Picking
+        R.banner.Visible = Dex.Picking
+        R.pickHighlight.Enabled = Dex.Picking
+        if not Dex.Picking then
+            R.pickHighlight.Adornee = nil
+        end
+    end
+    dadd(RS.RenderStepped:Connect(function()
+        if not Dex.Picking or Dex.Dead then return end
+        local hit = modelOf(pickRay(UIS:GetMouseLocation()))
+        if R.pickHighlight.Adornee ~= hit then
+            R.pickHighlight.Adornee = hit
+            R.bannerText.Text = hit and (hit.Name .. "  ·  " .. hit.ClassName) or L("pick_banner")
+        end
+    end))
+    local pickDown = nil
+    dadd(UIS.InputBegan:Connect(function(input, processed)
+        if not gui.Enabled or Dex.Dead then return end
+        if not Dex.Picking then
+            if UIS:GetFocusedTextBox() or not hovering then return end
+            local kc = Enum.KeyCode
+            local idx = Dex.Selected and rowIndex(Dex.Selected)
+            if input.KeyCode == kc.Down or input.KeyCode == kc.Up then
+                local nextIdx = idx and (idx + (input.KeyCode == kc.Down and 1 or -1)) or 1
+                if flat[nextIdx] then
+                    selectInst(flat[nextIdx].inst)
+                    scrollTo(nextIdx)
+                end
+            elseif input.KeyCode == kc.Right and idx and flat[idx].kids and not flat[idx].open then
+                Dex.Expanded[flat[idx].inst] = true
+                rebuild()
+            elseif input.KeyCode == kc.Left and idx then
+                if flat[idx].open then
+                    Dex.Expanded[flat[idx].inst] = nil
+                    rebuild()
+                elseif Dex.Selected and Dex.Selected.Parent and Dex.Selected.Parent ~= game then
+                    Dex.reveal(Dex.Selected.Parent)
+                end
+            elseif input.KeyCode == kc.C and (UIS:IsKeyDown(kc.LeftControl) or UIS:IsKeyDown(kc.RightControl)) and Dex.Selected then
+                U.clipboard(fullName(Dex.Selected))
+                toast(L("copied"))
+            end
+            return
+        end
+        if input.KeyCode == Enum.KeyCode.Escape then
+            Dex.setPicking(false)
+            return
+        end
+        if processed then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            pickDown = { pos = Vector2.new(input.Position.X, input.Position.Y), t = os.clock() }
+        end
+    end))
+    dadd(UIS.InputEnded:Connect(function(input)
+        if not Dex.Picking or not pickDown then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local down = pickDown
+        pickDown = nil
+        if (Vector2.new(input.Position.X, input.Position.Y) - down.pos).Magnitude > 6 or os.clock() - down.t > 0.6 then return end
+        if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then return end
+        local target = R.pickHighlight.Adornee
+        if not target then return end
+        Dex.setPicking(false)
+        task.defer(Dex.reveal, target)
+    end))
+
+    -- live refresh + prop refresh loops
+    task.spawn(function()
+        local acc = 0
+        while not Dex.Dead and not Dead do
+            task.wait(0.25)
+            acc += 0.25
+            if acc >= 1.5 and gui.Enabled and Dex.Live and not Dex.Picking and Dex.Query == "" and Dex.Filter == "All" then
+                acc = 0
+                rebuild()
+            end
+        end
+    end)
+    task.spawn(function()
+        while not Dex.Dead and not Dead do
+            task.wait(0.5)
+            if gui.Enabled and R.tab == "props" and not Dex.Picking then
+                for _, cell in ipairs(propCells) do
+                    local ok, v = pcall(cell.getter)
+                    if ok then
+                        local text = fmtVal(v)
+                        if text ~= cell.last then
+                            cell.last = text
+                            if cell.update then pcall(cell.update, v) end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    local vp = workspace.CurrentCamera.ViewportSize
+    R.scale.Scale = math.clamp(math.min(vp.X / 960, vp.Y / 640), 0.6, 1)
+    setTab("props")
+    rebuild()
+    updateStatus()
+end
+
+function Dex.open(on)
+    if on then buildDex() end
+    local gui = Dex.Gui
+    if not gui then return end
+    local state = on == true
+    if gui.Enabled == state then return end
+    if state then
+        if Dex.Picking then Dex.setPicking(false) end
+        rebuild()
+        if Dex.Selected then selectInst(Dex.Selected) end
+        gui.Enabled = true
+        if Dex.onOpen then pcall(Dex.onOpen) end
+    else
+        if Dex.Picking then Dex.setPicking(false) end
+        gui.Enabled = false
+        setSelectionBox(nil)
+        if Dex.onClose then pcall(Dex.onClose) end
+    end
+end
+
+function Dex.isOpen() return Dex.Gui ~= nil and Dex.Gui.Enabled end
+function Dex.toggle() Dex.open(not Dex.isOpen()) end
+function Dex.pick()
+    Dex.open(true)
+    Dex.setPicking(true)
+end
+
+function Dex.relocalize()
+    if not Dex.Gui then return end
+    R.title.Text = L("dex_title")
+    R.btnClose.Text = L("b_close")
+    R.btnLive.Text = L("b_live")
+    R.btnRefresh.Text = L("b_refresh")
+    R.btnPick.Text = L("b_pick")
+    R.search.PlaceholderText = L("search_ph")
+    R.bannerText.Text = L("pick_banner")
+    R.attrEmpty.Text = L("no_attr")
+    R.srcEmpty.Text = L("no_src")
+    R.logEmpty.Text = L("log_empty")
+    R.logClear.Text = L("b_clear")
+    R.srcCopy.Text = L("b_copy")
+    R.srcSave.Text = L("b_save")
+    for k, def in pairs(R.chipBtns) do def.btn.Text = L(def.key) end
+    for k, key in pairs(R.tabBtnDefs) do R.tabBtns[k].Text = L(key) end
+    if not Dex.Selected then R.headName.Text = L("none_sel") end
+    updateStatus()
+    rebuildActions()
+end
+
+function Dex.scanNil()
+    if type(getnilinstances) ~= "function" then return false end
+    local ok, list = pcall(getnilinstances)
+    if not ok or type(list) ~= "table" then return false end
+    local out = {}
+    for _, inst in ipairs(list) do
+        local okC, cn = pcall(function() return inst.ClassName end)
+        local skip = false
+        pcall(function()
+            skip = inst:IsA("GuiBase2d") or inst:IsA("UIComponent") or inst:IsA("UIBase")
+                or inst:IsA("TweenBase") or inst:IsA("AnimationTrack")
+                or (inst:IsA("ValueBase") and inst.Name == "Value")
+        end)
+        if okC and not skip then out[#out + 1] = inst end
+    end
+    Dex.NilList = out
+    return true
+end
+
+function Dex.destroy()
+    Dex.Dead = true
+    for _, c in ipairs(dexConns) do pcall(function() c:Disconnect() end) end
+    for _, w in pairs(Dex.Watchers) do pcall(function() w:Disconnect() end) end
+    for _, h in pairs(Dex.Highlights) do pcall(function() h:Destroy() end) end
+    if selBox then pcall(function() selBox:Destroy() end) end
+    if Dex.Gui then pcall(function() Dex.Gui:Destroy() end) end
+    Dex.Gui = nil
+end
+onUnload(Dex.destroy)
+
+----------------------------------------------------------------
+-- load VantixUI
+----------------------------------------------------------------
+local VANTIX_URL = "https://raw.githubusercontent.com/Snipez-Dev/Vantix/refs/heads/main/VantixUI6"
+local VantixUI = nil
+for attempt = 1, 4 do
+    local ok, result = pcall(function() return compile(game:HttpGet(VANTIX_URL))() end)
+    if ok and type(result) == "table" then
+        VantixUI = result
+        break
+    end
+    warn("[ARK HUB] VantixUI load failed (" .. attempt .. "): " .. tostring(result))
+    task.wait(0.6)
+end
+if not VantixUI then
+    warn("[ARK HUB] VantixUI failed to load — aborting")
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "ARK HUB", Text = "VantixUI failed to load. Check your executor's HTTP access.", Duration = 15,
+        })
+    end)
+    return
+end
+
+----------------------------------------------------------------
+-- main window
+----------------------------------------------------------------
+local buildOk, buildErr = pcall(function()
+    local Window = VantixUI:CreateWindow({
+        Title = "ARK HUB",
+        Theme = "Vantix",
+        AccentColor = C.accent,
+        Size = { 820, 500 },
+    })
+    if not Window then error("CreateWindow returned nil") end
+    Dex.ExcludeGui = Window.Gui
+    Dex.onOpen = function() pcall(function() Window:Minimize() end) end
+    Dex.onClose = function() pcall(function() Window:Restore() end) end
+
+    local function notify(title, text, icon, duration)
+        pcall(function()
+            Window:Notify({ Title = title, Text = tostring(text), Icon = icon or "info", Duration = duration or 4 })
+        end)
+    end
+
+    local startTime = os.clock()
+    local getBox
+
+    -- PLAYER ------------------------------------------------
+    local PlayerTab = Window:AddTab("Player", "user")
+    PlayerTab:AddLabel("Movement", "gauge")
+    local flyToggle = PlayerTab:AddToggle({
+        Title = "Fly", Subtitle = "WASD + Space / Shift", Icon = "navigation",
+        Default = false, Keybind = Enum.KeyCode.F,
+        Callback = function(on) S.Fly = on; P.setFly(on) end,
+    })
+    local flySpeedSlider = PlayerTab:AddSlider({
+        Title = "Fly Speed", Icon = "gauge", Min = 10, Max = 300, Default = 60,
+        Callback = function(v) S.FlySpeed = math.floor(v + 0.5) end,
+    })
+    local walkSlider = PlayerTab:AddSlider({
+        Title = "Walk Speed", Subtitle = "16 = normal", Icon = "activity", Min = 16, Max = 500, Default = 16,
+        Callback = function(v) S.WalkSpeed = math.floor(v + 0.5); P.setSpeed(S.WalkSpeed) end,
+    })
+    local jumpSlider = PlayerTab:AddSlider({
+        Title = "Jump Power", Subtitle = "50 = normal", Icon = "activity", Min = 50, Max = 500, Default = 50,
+        Callback = function(v) S.JumpPower = math.floor(v + 0.5); P.setJump(S.JumpPower) end,
+    })
+    local infJumpToggle = PlayerTab:AddToggle({
+        Title = "Infinite Jump", Subtitle = "Jump again in mid-air", Icon = "activity", Default = false,
+        Callback = function(on) S.InfJump = on; P.setInfJump(on) end,
+    })
+    PlayerTab:AddSeparator()
+    PlayerTab:AddLabel("Character", "user")
+    local noclipToggle = PlayerTab:AddToggle({
+        Title = "Noclip", Subtitle = "Walk through walls", Icon = "box",
+        Default = false, Keybind = Enum.KeyCode.N,
+        Callback = function(on) S.Noclip = on; P.setNoclip(on) end,
+    })
+    local clickTpToggle = PlayerTab:AddToggle({
+        Title = "Ctrl + Click TP", Subtitle = "Hold Ctrl and click to teleport", Icon = "crosshair", Default = false,
+        Callback = function(on) S.ClickTp = on; P.setClickTp(on) end,
+    })
+    PlayerTab:AddButton({
+        Title = "Reset Character", Icon = "refresh-cw", Text = "Reset",
+        Callback = function()
+            P.reset()
+            notify("Player", L("reset_n"), "refresh-cw", 2)
+        end,
+    })
+    PlayerTab:AddSeparator()
+    PlayerTab:AddLabel("World", "sun")
+    local fullbrightToggle = PlayerTab:AddToggle({
+        Title = "Fullbright", Subtitle = "Daylight, no fog, no shadows", Icon = "sun", Default = false,
+        Callback = function(on) S.Fullbright = on; P.setFullbright(on) end,
+    })
+    local fovSlider = PlayerTab:AddSlider({
+        Title = "Field of View", Icon = "eye", Min = 30, Max = 120, Default = 70,
+        Callback = function(v) S.Fov = math.floor(v + 0.5); P.setFov(S.Fov) end,
+    })
+    PlayerTab:AddSeparator()
+    PlayerTab:AddLabel("Session", "zap")
+    local afkToggle = PlayerTab:AddToggle({
+        Title = "Anti AFK", Subtitle = "Stops the idle kick", Icon = "zap", Default = true,
+        Callback = function(on) S.AntiAFK = on; P.setAntiAfk(on) end,
+    })
+    local respawnDropdown = PlayerTab:AddDropdown({
+        Title = "Respawn", Subtitle = "Where you appear after dying", Icon = "map-pin",
+        Options = { "Spawn Point", "Last Spot", "Safe Zone" }, Default = "Spawn Point",
+        Callback = function(sel) S.Spawn = sel end,
+    })
+    PlayerTab:AddButton({
+        Title = "Rejoin Server", Icon = "log-in", Text = "Rejoin",
+        Callback = function()
+            notify("Player", L("rejoin_n"), "log-in", 3)
+            task.wait(0.8)
+            P.rejoin()
+        end,
+    })
+    PlayerTab:AddButton({
+        Title = "Copy Join Script", Icon = "link", Text = "Copy",
+        Callback = function()
+            U.clipboard(string.format("game:GetService(\"TeleportService\"):TeleportToPlaceInstance(%d, \"%s\")", game.PlaceId, game.JobId))
+            notify("Player", L("join_copied"), "copy", 2)
+        end,
+    })
+    PlayerTab:AddButton({
+        Title = "Server Hop", Icon = "shuffle", Text = "Hop",
+        Callback = function()
+            notify("Player", L("hop_n"), "shuffle", 3)
+            if not P.serverHop() then notify("Player", L("hop_fail"), "x", 4) end
+        end,
+    })
+
+    -- EXPLORER ----------------------------------------------
+    local ExplorerTab = Window:AddTab("Explorer", "box")
+    local dexToggle = ExplorerTab:AddToggle({
+        Title = "Show Explorer", Icon = "box", Default = false, Keybind = Enum.KeyCode.B,
+        Callback = function(on) Dex.open(on) end,
+    })
+    Dex.onClose = function()
+        pcall(function() dexToggle:Set(false) end)
+        pcall(function() Window:Restore() end)
+    end
+    local liveToggle = ExplorerTab:AddToggle({
+        Title = "Live Tree", Subtitle = "Refresh every 1.5s", Icon = "refresh-cw", Default = true,
+        Callback = function(on) S.DexLive = on; Dex.Live = on end,
+    })
+    ExplorerTab:AddButton({
+        Title = "Pick In World", Subtitle = "Click anything to select it", Icon = "crosshair", Text = "Pick",
+        Callback = function()
+            Dex.pick()
+            pcall(function() dexToggle:Set(true) end)
+        end,
+    })
+    local selLabel = ExplorerTab:AddLabel(L("none_sel"), "crosshair")
+    Dex.onSelect = function(inst)
+        pcall(function() selLabel:Set(inst.Name .. "  ·  " .. inst.ClassName) end)
+    end
+    ExplorerTab:AddSeparator()
+    ExplorerTab:AddLabel("Hidden Instances", "eye")
+    local nilLabel = ExplorerTab:AddLabel("Nil instances: -", "eye")
+    ExplorerTab:AddButton({
+        Title = "Scan Nil Instances", Icon = "search", Text = "Scan",
+        Callback = function()
+            if Dex.scanNil() then
+                local scripts, remotes = 0, 0
+                for _, inst in ipairs(Dex.NilList) do
+                    local cn = inst.ClassName
+                    if cn == "LocalScript" or cn == "ModuleScript" or cn == "Script" then scripts += 1 end
+                    if cn:find("Remote") or cn:find("Bindable") then remotes += 1 end
+                end
+                nilLabel:Set("Nil: " .. #Dex.NilList .. " · Scripts: " .. scripts .. " · Remotes: " .. remotes)
+                notify("Explorer", L("nil_done", #Dex.NilList), "eye", 3)
+            else
+                notify("Explorer", L("nil_na"), "x", 4)
+            end
+        end,
+    })
+    ExplorerTab:AddButton({
+        Title = "Save Nil List", Icon = "save", Text = "Save",
+        Callback = function()
+            if #Dex.NilList == 0 and not Dex.scanNil() then
+                notify("Explorer", L("nil_na"), "x", 4)
+                return
+            end
+            local lines = { "ARK NIL INSTANCES", "PlaceId: " .. game.PlaceId, "Total: " .. #Dex.NilList, "" }
+            for _, inst in ipairs(Dex.NilList) do
+                pcall(function() lines[#lines + 1] = inst.ClassName .. " | " .. inst:GetFullName() end)
+            end
+            U.folder("ArkHub_service")
+            local path = "ArkHub_service/NilInstances_" .. game.PlaceId .. ".txt"
+            local ok = U.write(path, table.concat(lines, "\n"))
+            notify("Explorer", ok and L("saved_to", path) or L("nowrite"), ok and "save" or "x", 4)
+        end,
+    })
+
+    -- SCRIPT SEARCH -----------------------------------------
+    local SearchTab = Window:AddTab("Script Search", "search")
+    local ixStats = SearchTab:AddLabel("Scripts: 0 · Lines: 0", "database")
+    local ixProgress = SearchTab:AddLabel("Progress: -", "activity")
+    local ixModules = true
+    local ixCache = true
+    local ixModulesToggle = SearchTab:AddToggle({
+        Title = "Include ModuleScripts", Icon = "box", Default = true,
+        Callback = function(on) ixModules = on end,
+    })
+    local ixCacheToggle = SearchTab:AddToggle({
+        Title = "Save index for this map", Icon = "save", Default = true,
+        Callback = function(on) ixCache = on end,
+    })
+    IX.onProgress = function(finished)
+        pcall(function() ixStats:Set("Scripts: " .. #IX.entries .. " · Lines: " .. IX.lines) end)
+        pcall(function() ixProgress:Set("Progress: " .. IX.done .. " / " .. math.max(1, IX.total)) end)
+        if finished == true then
+            notify("Script Search", L("ix_done", #IX.entries, IX.failed), "check", 4)
+        end
+    end
+    SearchTab:AddButton({
+        Title = "Build Index", Subtitle = "Decompiles one script per frame", Icon = "play", Text = "Build",
+        Callback = function()
+            local ok, why = IX.build(ixModules, ixCache)
+            if not ok then
+                notify("Script Search", why == "nodecompile" and L("ix_nodec") or L("ix_busy"), "x", 4)
+            else
+                notify("Script Search", L("ix_started"), "refresh-cw", 3)
+            end
+        end,
+    })
+    SearchTab:AddButton({
+        Title = "Clear Index", Icon = "trash-2", Text = "Clear",
+        Callback = function()
+            IX.clear()
+            IX.onProgress()
+        end,
+    })
+    SearchTab:AddSeparator()
+    local matchCase, wholeWord = false, false
+    local caseToggle = SearchTab:AddToggle({
+        Title = "Match case", Icon = "type", Default = false,
+        Callback = function(on) matchCase = on end,
+    })
+    local wordToggle = SearchTab:AddToggle({
+        Title = "Whole word", Icon = "type", Default = false,
+        Callback = function(on) wholeWord = on end,
+    })
+    local queryBox = SearchTab:AddTextBox({ Title = "Search for", Icon = "search", Placeholder = "FireServer, Damage, Coins" })
+    local matchesLabel = SearchTab:AddLabel("Matches: 0", "search")
+    local results, picked = {}, nil
+    local previewConsole = SearchTab:AddConsole({ Title = "Preview", Height = 140 })
+    local function showPreview(r)
+        pcall(function()
+            previewConsole:Clear()
+            previewConsole:Write(table.concat(r.entry.parts, ".") .. "  ·  " .. L("ix_line", r.line))
+            for _, line in ipairs(IX.context(r, 3)) do previewConsole:Write(line) end
+        end)
+    end
+    local resultsDropdown = SearchTab:AddDropdown({
+        Title = "Results", Icon = "list", Options = { L("ix_none") }, Default = L("ix_none"),
+        Callback = function(sel)
+            for _, r in ipairs(results) do
+                if r.label == sel then
+                    picked = r
+                    showPreview(r)
+                    return
+                end
+            end
+        end,
+    })
+    SearchTab:AddButton({
+        Title = "Search", Icon = "search", Text = "Search",
+        Callback = function()
+            local q = tostring(getBox(queryBox, "")):match("^%s*(.-)%s*$")
+            if q == "" then
+                notify("Script Search", L("ix_empty"), "x", 3)
+                return
+            end
+            if #IX.entries == 0 then
+                if not IX.loadCache() then
+                    notify("Script Search", L("ix_need"), "x", 4)
+                    return
+                end
+                IX.onProgress()
+            end
+            local found, total = IX.find(q, { matchCase = matchCase, wholeWord = wholeWord, limit = 200 })
+            results = found
+            local labels, used = {}, {}
+            for _, r in ipairs(found) do
+                local text = r.text:gsub("^%s+", "")
+                if #text > 38 then text = text:sub(1, 36) .. "…" end
+                local lbl = r.entry.name .. " · " .. r.line .. " · " .. text
+                while used[lbl] do lbl ..= " " end
+                used[lbl] = true
+                r.label = lbl
+                labels[#labels + 1] = lbl
+            end
+            if #labels == 0 then labels = { L("ix_none") } end
+            pcall(function() matchesLabel:Set("Matches: " .. total) end)
+            pcall(function()
+                resultsDropdown:SetOptions(labels)
+                resultsDropdown:Set(labels[1])
+            end)
+            picked = found[1]
+            if picked then
+                showPreview(picked)
+            else
+                pcall(function()
+                    previewConsole:Clear()
+                    previewConsole:Write(L("ix_nohit", q))
+                end)
+            end
+        end,
+    })
+    SearchTab:AddButton({
+        Title = "Open in Explorer", Icon = "file-code", Text = "Open",
+        Callback = function()
+            if not picked then
+                notify("Script Search", L("ix_pick"), "x", 3)
+                return
+            end
+            local inst = picked.entry.inst
+            if not inst or not inst.Parent then inst = resolvePath(picked.entry.parts) end
+            if not inst then
+                notify("Script Search", L("ix_gone"), "x", 4)
+                return
+            end
+            Dex.openSource(inst, picked.line)
+            pcall(function() dexToggle:Set(true) end)
+        end,
+    })
+    SearchTab:AddButton({
+        Title = "Copy Line", Icon = "copy", Text = "Copy",
+        Callback = function()
+            if picked then
+                U.clipboard(picked.text)
+                notify("Script Search", L("copied"), "copy", 2)
+            end
+        end,
+    })
+    task.spawn(function()
+        if IX.loadCache() then IX.onProgress() end
+    end)
+
+    -- REMOTES -----------------------------------------------
+    local RemotesTab = Window:AddTab("Remotes", "radio")
+    local recordToggle = RemotesTab:AddToggle({
+        Title = "Record", Icon = "radio", Default = false, Keybind = Enum.KeyCode.R,
+        Callback = function(on)
+            Spy.setRecording(on)
+            if Spy.Recording and Spy.Hook == "unsupported" then
+                notify("Remote Spy", L("spy_unavail"), "x", 5)
+            end
+        end,
+    })
+    local spyStats = RemotesTab:AddLabel("Captured: 0 · Out: 0 · In: 0", "activity")
+    local spyRate = RemotesTab:AddLabel("Per second: 0 · Stored: 0", "gauge")
+    local feedConsole = RemotesTab:AddConsole({ Title = "Live Feed", Height = 200 })
+    local spyFileBox = RemotesTab:AddTextBox({ Title = "File Name", Icon = "file-code", Placeholder = "RemoteSpy" })
+    RemotesTab:AddButton({
+        Title = "Save File", Subtitle = "Writes every stored call as a script", Icon = "save", Text = "Save",
+        Callback = function()
+            local code = Spy.generateScript()
+            if not code then
+                notify("Remote Spy", L("no_data"), "x", 3)
+                return
+            end
+            if not U.folder("ArkHub_service") then
+                notify("Remote Spy", L("nofolder", "ArkHub_service"), "x", 4)
+                return
+            end
+            local name = U.safe(getBox(spyFileBox, "RemoteSpy"))
+            local path = "ArkHub_service/" .. name .. "_" .. os.date("%H%M%S") .. ".lua"
+            local ok, err = U.write(path, code)
+            notify("Remote Spy", ok and L("saved_to", path) or L("save_fail", tostring(err)), ok and "save" or "x", 4)
+        end,
+    })
+    RemotesTab:AddButton({
+        Title = "Copy as Script", Icon = "copy", Text = "Copy",
+        Callback = function()
+            local code = Spy.generateScript()
+            if not code then
+                notify("Remote Spy", L("no_data"), "x", 3)
+                return
+            end
+            U.clipboard(code)
+            notify("Remote Spy", L("copied"), "copy", 2)
+        end,
+    })
+    RemotesTab:AddButton({
+        Title = "Replay Last Call", Subtitle = "Re-fires the newest outgoing call", Icon = "play", Text = "Replay",
+        Callback = function()
+            if Spy.replayLast() then
+                notify("Remote Spy", L("replayed"), "play", 2)
+            else
+                notify("Remote Spy", L("no_last"), "x", 3)
+            end
+        end,
+    })
+    local ignoreBox, onlyBox
+    RemotesTab:AddButton({
+        Title = "Ignore Last Remote", Icon = "x", Text = "Ignore",
+        Callback = function()
+            local log = Spy.LastOut
+            if not log then
+                notify("Remote Spy", L("no_last"), "x", 3)
+                return
+            end
+            Spy.Opts.Ignore[log.Name:lower()] = true
+            local cur = getBox(ignoreBox, "")
+            pcall(function() ignoreBox:Set(cur ~= "" and (cur .. ", " .. log.Name) or log.Name) end)
+            notify("Remote Spy", L("blocked"), "check", 2)
+        end,
+    })
+    RemotesTab:AddButton({
+        Title = "Clear", Icon = "trash-2", Text = "Clear",
+        Callback = function()
+            Spy.clear()
+            pcall(function() feedConsole:Clear() end)
+        end,
+    })
+    RemotesTab:AddSeparator()
+    RemotesTab:AddLabel("Recording Scope", "layers")
+    local typeLabels, typeByKey = {}, {}
+    for _, k in ipairs(TYPE_KEYS) do
+        typeLabels[#typeLabels + 1] = TYPE_LABEL[k]
+        typeByKey[TYPE_LABEL[k]] = k
+    end
+    local defaultTypes = {}
+    for _, k in ipairs(TYPE_KEYS) do
+        if Spy.Opts.Types[k] then defaultTypes[#defaultTypes + 1] = TYPE_LABEL[k] end
+    end
+    local function toSet(sel)
+        local set = {}
+        if type(sel) == "table" then
+            for k, v in pairs(sel) do
+                if type(k) == "number" then set[tostring(v)] = true elseif v then set[tostring(k)] = true end
+            end
+        elseif sel ~= nil then
+            set[tostring(sel)] = true
+        end
+        return set
+    end
+    local typesDropdown = RemotesTab:AddMultiDropdown({
+        Title = "Types", Icon = "radio", Options = typeLabels, Default = defaultTypes,
+        Callback = function(sel)
+            local set = toSet(sel)
+            for _, k in ipairs(TYPE_KEYS) do
+                Spy.Opts.Types[k] = set[TYPE_LABEL[k]] == true
+            end
+            if Spy.Opts.Types.Incoming and Spy.Recording then Spy.setupIncoming() end
+        end,
+    })
+    local areasDropdown = RemotesTab:AddMultiDropdown({
+        Title = "Areas", Icon = "folder", Options = AREA_KEYS, Default = AREA_KEYS,
+        Callback = function(sel)
+            local set = toSet(sel)
+            for _, k in ipairs(AREA_KEYS) do Spy.Opts.Areas[k] = set[k] == true end
+        end,
+    })
+    RemotesTab:AddSeparator()
+    RemotesTab:AddLabel("Filters", "filter")
+    ignoreBox = RemotesTab:AddTextBox({ Title = "Ignore (comma separated)", Icon = "x", Placeholder = "Name1, Name2" })
+    onlyBox = RemotesTab:AddTextBox({ Title = "Only (comma separated)", Icon = "check", Placeholder = "Name1, Name2" })
+    local function applyFilters()
+        Spy.Opts.Ignore = parseNames(getBox(ignoreBox, ""))
+        Spy.Opts.Only = parseNames(getBox(onlyBox, ""))
+    end
+    RemotesTab:AddButton({
+        Title = "Apply Filters", Icon = "check", Text = "Apply",
+        Callback = function()
+            applyFilters()
+            notify("Remote Spy", L("done"), "check", 2)
+        end,
+    })
+    local maxSlider = RemotesTab:AddSlider({
+        Title = "Log Limit", Icon = "database", Min = 100, Max = 20000, Default = 5000,
+        Callback = function(v) Spy.Opts.Max = math.floor(v + 0.5) end,
+    })
+
+    -- DUMPER ------------------------------------------------
+    local DumperTab = Window:AddTab("Dumper", "file-code")
+    local dumpMode = "Source Only"
+    local modeDropdown = DumperTab:AddDropdown({
+        Title = "Mode", Subtitle = "Output format for Dump Selected", Icon = "settings",
+        Options = { "Source Only", "Decompile Scripts", "Full Save" }, Default = "Source Only",
+        Callback = function(sel) dumpMode = sel end,
+    })
+    local ROOT_NAMES = { "Workspace", "Players", "ReplicatedStorage", "ReplicatedFirst", "StarterGui", "StarterPlayer" }
+    local rootSet = {}
+    local rootsDropdown = DumperTab:AddMultiDropdown({
+        Title = "Dump Roots", Icon = "folder", Options = ROOT_NAMES, Default = {},
+        Callback = function(sel) rootSet = toSet(sel) end,
+    })
+    local mainFileBox = DumperTab:AddTextBox({ Title = "Main File", Icon = "file-code", Placeholder = "DumpedMap" })
+    local scriptFileBox = DumperTab:AddTextBox({ Title = "Script File", Icon = "file-code", Placeholder = "ClientScripts" })
+    local clientFileBox = DumperTab:AddTextBox({ Title = "Client File", Icon = "file-code", Placeholder = "ClientRuntime" })
+    local remoteFileBox = DumperTab:AddTextBox({ Title = "Remote File", Icon = "file-code", Placeholder = "RemoteDump" })
+    local function selectedRoots()
+        local out = {}
+        for _, name in ipairs(ROOT_NAMES) do
+            if rootSet[name] then
+                local ok, svc = pcall(function() return game:GetService(name) end)
+                if ok and svc then out[#out + 1] = svc end
+            end
+        end
+        return out
+    end
+    getBox = function(box, default)
+        local ok, v = pcall(function() return box:Get() end)
+        v = ok and tostring(v or "") or ""
+        if v == "" then return default end
+        return v
+    end
+    DumperTab:AddButton({
+        Title = "Dump Selected", Icon = "play", Text = "Dump",
+        Callback = function()
+            local roots = selectedRoots()
+            if #roots == 0 then
+                notify("Dumper", L("no_root"), "x", 3)
+                return
+            end
+            notify("Dumper", L("dumping"), "refresh-cw", 3)
+            local ok, err = pcall(function()
+                local name = U.safe(getBox(mainFileBox, "DumpedMap"))
+                if dumpMode == "Full Save" then
+                    local saved, detail = D.rbxl(name .. "_Full_" .. game.PlaceId, { noscripts = false })
+                    if not saved then error(detail) end
+                else
+                    if type(writefile) ~= "function" then error(L("nowrite")) end
+                    if not U.folder("ArkHub_service") then error(L("nofolder", "ArkHub_service")) end
+                    local path = "ArkHub_service/" .. name .. "_" .. game.PlaceId .. ".lua"
+                    local okW, errW = U.write(path, D.instanceScript(roots, { decompile = dumpMode == "Decompile Scripts" }))
+                    if not okW then error(tostring(errW)) end
+                end
+            end)
+            notify("Dumper", ok and L("dump_ok") or L("dump_fail", tostring(err)), ok and "check" or "x", 4)
+        end,
+    })
+    DumperTab:AddButton({
+        Title = "Dump Whole Game", Subtitle = "saveinstance / USSI, ignores roots", Icon = "database", Text = "Dump All",
+        Callback = function()
+            notify("Dumper", L("dumping_all"), "refresh-cw", 3)
+            local saved, detail = D.rbxl(U.safe(getBox(mainFileBox, "DumpedMap")) .. "_All_" .. game.PlaceId, { noscripts = false, mode = "full" })
+            notify("Dumper", saved and L("dump_all_ok") or L("dump_fail", tostring(detail)), saved and "check" or "x", 5)
+        end,
+    })
+    DumperTab:AddSeparator()
+    DumperTab:AddLabel("Map", "map")
+    local mapFormat = ".rbxl"
+    local formatDropdown = DumperTab:AddDropdown({
+        Title = "Format", Icon = "map", Options = { ".rbxl", ".txt" }, Default = ".rbxl",
+        Callback = function(sel) mapFormat = sel end,
+    })
+    DumperTab:AddButton({
+        Title = "Dump Map", Icon = "map", Text = "Dump",
+        Callback = function()
+            notify("Dumper", L("map_dumping"), "refresh-cw", 3)
+            local name = U.safe(getBox(mainFileBox, "DumpedMap"))
+            if mapFormat == ".rbxl" then
+                local saved, detail = D.rbxl(name .. "_Map_" .. game.PlaceId)
+                notify("Dumper", saved and L("map_saved", tostring(detail)) or L("map_none", tostring(detail)), saved and "check" or "x", 5)
+            else
+                local path = "ArkHub_service/" .. name .. "_Map_" .. game.PlaceId .. ".txt"
+                local ok, err = pcall(function()
+                    if type(writefile) ~= "function" then error(L("nowrite")) end
+                    if not U.folder("ArkHub_service") then error(L("nofolder", "ArkHub_service")) end
+                    local okW, errW = U.write(path, D.instanceScript({ workspace }, { skipScripts = true }))
+                    if not okW then error(tostring(errW)) end
+                end)
+                if ok and D.waitFile(path, 3) then
+                    notify("Dumper", L("saved_to", path), "check", 4)
+                else
+                    notify("Dumper", L("dump_fail", tostring(err or "file not found")), "x", 4)
+                end
+            end
+        end,
+    })
+    DumperTab:AddSeparator()
+    DumperTab:AddLabel("Scripts", "file-code")
+    local dumpStatus = DumperTab:AddLabel(L("ready"), "activity")
+    local dumpProgress = DumperTab:AddLabel("Progress: -", "gauge")
+    local function prog(i, total)
+        pcall(function() dumpProgress:Set("Progress: " .. i .. " / " .. total) end)
+    end
+    local wantLS, wantMS = true, true
+    local lsToggle = DumperTab:AddToggle({ Title = "LocalScript", Icon = "file-code", Default = true, Callback = function(on) wantLS = on end })
+    local msToggle = DumperTab:AddToggle({ Title = "ModuleScript", Icon = "box", Default = true, Callback = function(on) wantMS = on end })
+    DumperTab:AddButton({
+        Title = "Dump Scripts", Icon = "file-code", Text = "Dump",
+        Callback = function()
+            local roots = selectedRoots()
+            if #roots == 0 then
+                dumpStatus:Set(L("no_root"))
+                notify("Dumper", L("no_root"), "x", 3)
+                return
+            end
+            dumpStatus:Set(L("dumping"))
+            local ok, r = pcall(D.scripts, roots, {
+                LocalScript = wantLS, ModuleScript = wantMS,
+                FileName = getBox(scriptFileBox, "ClientScripts"), onProgress = prog,
+            })
+            if ok and r.ok then
+                dumpStatus:Set(L("st_script", r.count, r.readable, r.unavailable))
+                notify("Dumper", L("st_script", r.count, r.readable, r.unavailable), "check", 4)
+            else
+                local err = ok and tostring(r.error) or tostring(r)
+                dumpStatus:Set(err)
+                notify("Dumper", L("dump_fail", err), "x", 4)
+            end
+        end,
+    })
+    DumperTab:AddButton({
+        Title = "Dump Client Runtime", Icon = "monitor", Text = "Dump",
+        Callback = function()
+            dumpStatus:Set(L("dumping"))
+            local ok, r = pcall(D.client, { ModuleScript = wantMS, FileName = getBox(clientFileBox, "ClientRuntime"), onProgress = prog })
+            if ok and r.ok then
+                dumpStatus:Set(L("st_client", r.count, r.readable, r.unavailable))
+                notify("Dumper", L("st_client", r.count, r.readable, r.unavailable), "check", 4)
+            else
+                local err = ok and tostring(r.error) or tostring(r)
+                dumpStatus:Set(err)
+                notify("Dumper", L("dump_fail", err), "x", 4)
+            end
+        end,
+    })
+    DumperTab:AddSeparator()
+    DumperTab:AddLabel("Remotes", "radio")
+    local remoteStatus = DumperTab:AddLabel(L("ready"), "radio")
+    local wantRE, wantRF = true, true
+    local reToggle = DumperTab:AddToggle({ Title = "RemoteEvent", Icon = "radio", Default = true, Callback = function(on) wantRE = on end })
+    local rfToggle = DumperTab:AddToggle({ Title = "RemoteFunction", Icon = "send", Default = true, Callback = function(on) wantRF = on end })
+    DumperTab:AddButton({
+        Title = "Dump Remotes", Icon = "radio", Text = "Dump",
+        Callback = function()
+            local roots = selectedRoots()
+            if #roots == 0 then
+                remoteStatus:Set(L("no_root"))
+                notify("Dumper", L("no_root"), "x", 3)
+                return
+            end
+            remoteStatus:Set(L("dumping"))
+            local ok, r = pcall(D.remotes, roots, {
+                RemoteEvent = wantRE, RemoteFunction = wantRF,
+                FileName = getBox(remoteFileBox, "RemoteDump"),
+            })
+            if ok and r.ok then
+                remoteStatus:Set(L("found_remotes", r.remotes))
+                notify("Dumper", L("found_remotes", r.remotes), "check", 4)
+            else
+                local err = ok and tostring(r.error) or tostring(r)
+                remoteStatus:Set(err)
+                notify("Dumper", L("dump_fail", err), "x", 4)
+            end
+        end,
+    })
+    DumperTab:AddSeparator()
+    DumperTab:AddLabel("Extra", "layers")
+    DumperTab:AddButton({
+        Title = "Dump GUI", Icon = "layout-dashboard", Text = "Dump",
+        Callback = function()
+            notify("Dumper", L("dumping"), "refresh-cw", 3)
+            local ok, result = pcall(function()
+                if type(writefile) ~= "function" then error(L("nowrite")) end
+                local playerGui = LP:FindFirstChildOfClass("PlayerGui")
+                local root = (playerGui and #playerGui:GetChildren() > 0) and playerGui or game:GetService("StarterGui")
+                if not U.folder("ArkHub_service") then error(L("nofolder", "ArkHub_service")) end
+                local path = "ArkHub_service/" .. U.safe(getBox(mainFileBox, "DumpedMap")) .. "_GUI_" .. game.PlaceId .. ".lua"
+                local code = D.instanceScript({ root }, {
+                    skipScripts = true,
+                    rootExpr = function() return "game:GetService(\"StarterGui\")" end,
+                })
+                local okW, errW = U.write(path, code)
+                if not okW then error(tostring(errW)) end
+                return path
+            end)
+            notify("Dumper", ok and L("saved_to", tostring(result)) or L("dump_fail", tostring(result)), ok and "check" or "x", 4)
+        end,
+    })
+    DumperTab:AddButton({
+        Title = "Dump Nil Instances", Icon = "eye", Text = "Dump",
+        Callback = function()
+            if type(writefile) ~= "function" then
+                notify("Dumper", L("nowrite"), "x", 4)
+                return
+            end
+            if not Dex.scanNil() then
+                notify("Dumper", L("nil_na"), "x", 4)
+                return
+            end
+            notify("Dumper", L("dumping"), "refresh-cw", 3)
+            local list = table.clone(Dex.NilList)
+            local manifest = { "ARK NIL INSTANCES", "PlaceId: " .. game.PlaceId, "Total: " .. #list, "" }
+            local scripts = {}
+            for i, inst in ipairs(list) do
+                pcall(function()
+                    manifest[#manifest + 1] = inst.ClassName .. " | " .. inst:GetFullName()
+                    if inst:IsA("LocalScript") or inst:IsA("ModuleScript") then scripts[#scripts + 1] = inst end
+                end)
+                if i % 500 == 0 then task.wait() end
+            end
+            local code = { "-- ARK NIL SCRIPTS | PlaceId " .. game.PlaceId .. " | " .. #scripts .. " scripts", "" }
+            local readable = 0
+            for i, s in ipairs(scripts) do
+                local src, how = D.readSource(s)
+                if src then readable += 1 end
+                code[#code + 1] = "-- " .. s.ClassName .. " | " .. s:GetFullName() .. " | " .. tostring(how)
+                code[#code + 1] = src or "-- SOURCE_UNAVAILABLE"
+                code[#code + 1] = ""
+                if i % 5 == 0 then task.wait() end
+            end
+            U.folder("ArkHub_service")
+            local mPath = "ArkHub_service/Nil_Manifest_" .. game.PlaceId .. ".txt"
+            local cPath = "ArkHub_service/Nil_Code_" .. game.PlaceId .. ".lua"
+            local ok1 = U.write(mPath, table.concat(manifest, "\n"))
+            local ok2 = U.write(cPath, table.concat(code, "\n"))
+            if ok1 and ok2 then
+                notify("Dumper", L("st_script", #scripts, readable, #scripts - readable), "check", 5)
+            else
+                notify("Dumper", L("files"), "x", 4)
+            end
+        end,
+    })
+
+    -- SETTINGS ----------------------------------------------
+    local SettingsTab = Window:AddTab("Settings", "settings")
+    local langDropdown = SettingsTab:AddDropdown({
+        Title = "Language (hub messages)", Icon = "globe", Options = { "English", "ไทย" }, Default = "English",
+        Callback = function(sel)
+            Lang = sel == "ไทย" and "TH" or "EN"
+            Dex.relocalize()
+            notify("Settings", L("lang_set"), "globe", 2)
+        end,
+    })
+    local themeNames = {}
+    for name in pairs(VantixUI.Themes) do themeNames[#themeNames + 1] = name end
+    table.sort(themeNames)
+    local themeDropdown = SettingsTab:AddDropdown({
+        Title = "Theme", Icon = "palette", Options = themeNames, Default = Window:GetTheme(),
+        Callback = function(sel) Window:SetTheme(sel) end,
+    })
+    local accentPicker = SettingsTab:AddColorPicker({
+        Title = "Accent Color", Icon = "droplet", Default = C.accent,
+        Callback = function(col) VantixUI:SetAccentColor(col) end,
+    })
+    SettingsTab:AddToggleKey({ Title = "UI Toggle Key", Subtitle = "Hides / shows the window", Icon = "keyboard" })
+    local Panel = VantixUI:CreateNewWindow({
+        Title = "Ark Stats", Size = { 240 }, Minimizable = true,
+    })
+    Panel:AddHeader("Session")
+    local upRow = Panel:AddRow("Uptime")
+    local fpsRow = Panel:AddRow("FPS")
+    local pingRow = Panel:AddRow("Ping")
+    local playersRow = Panel:AddRow("Players")
+    Panel:AddSeparator()
+    Panel:AddHeader("Spy")
+    local spyRow = Panel:AddRow("Captured")
+    local statsToggle = SettingsTab:AddToggle({
+        Title = "Show Stats Panel", Icon = "gauge", Default = true,
+        Callback = function(on) Panel:SetVisible(on) end,
+    })
+    local openBtnToggle = SettingsTab:AddOpenButtonToggle({
+        Title = "Hide On-Screen Menu Button", Subtitle = "Menu key only when minimized",
+    })
+    SettingsTab:AddSeparator()
+    SettingsTab:AddLabel("Config", "save")
+    Window.ConfigManager:SetFolder("ArkHub_service/Configs")
+    local cfg = Window.ConfigManager:CreateConfig("Default")
+    Window.ConfigManager:UseLast(cfg)
+    cfg:RegisterElement("Fly", flyToggle)
+    cfg:RegisterElement("FlySpeed", flySpeedSlider)
+    cfg:RegisterElement("WalkSpeed", walkSlider)
+    cfg:RegisterElement("JumpPower", jumpSlider)
+    cfg:RegisterElement("InfJump", infJumpToggle)
+    cfg:RegisterElement("Noclip", noclipToggle)
+    cfg:RegisterElement("ClickTp", clickTpToggle)
+    cfg:RegisterElement("Fullbright", fullbrightToggle)
+    cfg:RegisterElement("Fov", fovSlider)
+    cfg:RegisterElement("AntiAFK", afkToggle)
+    cfg:RegisterElement("Respawn", respawnDropdown)
+    cfg:RegisterElement("DexLive", liveToggle)
+    cfg:RegisterElement("IxModules", ixModulesToggle)
+    cfg:RegisterElement("IxCache", ixCacheToggle)
+    cfg:RegisterElement("IxCase", caseToggle)
+    cfg:RegisterElement("IxWord", wordToggle)
+    cfg:RegisterElement("SpyTypes", typesDropdown)
+    cfg:RegisterElement("SpyAreas", areasDropdown)
+    cfg:RegisterElement("SpyIgnore", ignoreBox)
+    cfg:RegisterElement("SpyOnly", onlyBox)
+    cfg:RegisterElement("SpyMax", maxSlider)
+    cfg:RegisterElement("SpyFileName", spyFileBox)
+    cfg:RegisterElement("DumpMode", modeDropdown)
+    cfg:RegisterElement("DumpRoots", rootsDropdown)
+    cfg:RegisterElement("MainFile", mainFileBox)
+    cfg:RegisterElement("ScriptFile", scriptFileBox)
+    cfg:RegisterElement("ClientFile", clientFileBox)
+    cfg:RegisterElement("RemoteFile", remoteFileBox)
+    cfg:RegisterElement("MapFormat", formatDropdown)
+    cfg:RegisterElement("DumpLS", lsToggle)
+    cfg:RegisterElement("DumpMS", msToggle)
+    cfg:RegisterElement("DumpRE", reToggle)
+    cfg:RegisterElement("DumpRF", rfToggle)
+    cfg:RegisterElement("Language", langDropdown)
+    cfg:RegisterElement("Theme", themeDropdown)
+    cfg:RegisterElement("Accent", accentPicker)
+    cfg:RegisterElement("StatsPanel", statsToggle)
+    cfg:RegisterElement("HideOpenButton", openBtnToggle)
+    Window.ConfigManager:AddConfigSection(SettingsTab, cfg)
+    SettingsTab:AddButton({
+        Title = "Save Config", Icon = "save", Text = "Save",
+        Callback = function()
+            cfg:Save()
+            notify("Config", L("cfg_saved", cfg.Name), "save", 2)
+        end,
+    })
+    SettingsTab:AddSeparator()
+
+    local function unload()
+        if Dead then return end
+        Dead = true
+        for _, fn in ipairs(Cleanups) do pcall(fn) end
+        for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
+        pcall(function() Panel:Destroy() end)
+        pcall(function() Window:Destroy() end)
+        if getgenv then getgenv().__ARK_HUB_UNLOAD = nil end
+    end
+    if getgenv then getgenv().__ARK_HUB_UNLOAD = unload end
+    SettingsTab:AddButton({
+        Title = "Unload Ark Hub", Subtitle = "Restores everything and closes the UI", Icon = "log-out", Text = "Unload",
+        Callback = unload,
+    })
+
+    -- background loops --------------------------------------
+    task.spawn(function()
+        local frames, last = 0, os.clock()
+        while not Dead do
+            RS.Heartbeat:Wait()
+            frames += 1
+            local now = os.clock()
+            if now - last >= 1 then
+                pcall(function() fpsRow:Set(frames) end)
+                frames, last = 0, now
+                pcall(function() upRow:Set(U.fmtTime(now - startTime)) end)
+                pcall(function() playersRow:Set(#Players:GetPlayers() .. " / " .. Players.MaxPlayers) end)
+                local ok, ping = pcall(function()
+                    return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+                end)
+                if ok then pcall(function() pingRow:Set(string.format("%dms", ping)) end) end
+                pcall(function() spyRow:Set(Spy.Total) end)
+            end
+        end
+    end)
+
+    task.spawn(function()
+        local samples = {}
+        local lastSeq, written = 0, 0
+        while not Dead do
+            task.wait(0.2)
+            local now = os.clock()
+            samples[#samples + 1] = { now, Spy.Total }
+            while #samples > 1 and now - samples[1][1] > 1 do table.remove(samples, 1) end
+            local rate = 0
+            if now - samples[1][1] > 0.05 then
+                rate = math.floor((Spy.Total - samples[1][2]) / (now - samples[1][1]) + 0.5)
+            end
+            pcall(function() spyStats:Set("Captured: " .. Spy.Total .. " · Out: " .. (Spy.Out + Spy.Bind) .. " · In: " .. Spy.In) end)
+            pcall(function() spyRate:Set("Per second: " .. rate .. " · Stored: " .. #Spy.Logs .. " / " .. Spy.Opts.Max) end)
+            local feed = Spy.Feed
+            local newest = feed[#feed]
+            if newest and lastSeq < newest.Seq then
+                local i = #feed
+                while i > 1 and lastSeq < feed[i - 1].Seq and #feed - i < 5 do i -= 1 end
+                for j = i, #feed do
+                    written += 1
+                    if written > 250 then
+                        written = 0
+                        pcall(function() feedConsole:Clear() end)
+                    end
+                    local line = Spy.feedLine(feed[j])
+                    pcall(function() feedConsole:Write(line) end)
+                end
+                lastSeq = newest.Seq
+            end
+        end
+    end)
+
+    -- finalize ----------------------------------------------
+    pcall(installHook)
+    task.delay(0.3, function()
+        applyAll()
+        cfg:Load()
+        applyFilters()
+    end)
+    task.delay(1.2, function()
+        notify("ARK HUB", L("loaded"), "check", 5)
+    end)
+end)
+
+if not buildOk then
+    warn("[ARK HUB] build error: " .. tostring(buildErr))
+end
