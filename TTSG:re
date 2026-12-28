@@ -1,0 +1,2621 @@
+-- ============================================================
+-- ARK HUB — TTSG:Remake  (Beast Titan / ZekeY)  rev 2
+-- BridgeNet.dataRemoteEvent payloads verbatim from capture.
+-- ["5"] = UNIT DIRECTION.
+--
+-- rev 2 changes:
+--  * Calibration: regression over a 0.45s window of timestamped samples
+--    (gravity from vy slope). Launch speed is derived from the HORIZONTAL
+--    velocity and the direction we sent, so it no longer depends on the
+--    unknown server release time.
+--  * Launch origin: lateral offset measured from the rock; the along-track
+--    component is left at its prior (it can't be measured through latency).
+--  * Lead: iterative solve, includes Y velocity + gravity + floor clamp,
+--    latency compensation (slider), own velocity tracker for targets.
+--  * Target is picked fresh at release (not the cached ESP target).
+--  * New: Trajectory Line toggle (predicted arc + impact marker).
+-- ============================================================
+
+local function getService(n)
+    local s = game:GetService(n)
+    return (cloneref and cloneref(s)) or s
+end
+
+local TweenService      = getService("TweenService")
+local UserInputService  = getService("UserInputService")
+local Players           = getService("Players")
+local Workspace         = getService("Workspace")
+local ReplicatedStorage = getService("ReplicatedStorage")
+local RunService        = getService("RunService")
+local CoreGui           = getService("CoreGui")
+local HttpService       = getService("HttpService")
+local LocalPlayer       = Players.LocalPlayer
+
+local genv = (getgenv and getgenv()) or _G
+if type(genv.__ARKHUB_TTSG_CLEANUP) == "function" then
+    pcall(genv.__ARKHUB_TTSG_CLEANUP)
+    genv.__ARKHUB_TTSG_CLEANUP = nil
+end
+
+local alive = true
+local conns = {}
+local function track(c) table.insert(conns, c); return c end
+
+local THEME = {
+    ACCENT = Color3.fromRGB(180, 140, 75),
+    BG     = Color3.fromRGB(32, 28, 26),
+    PANEL  = Color3.fromRGB(25, 22, 20),
+    BTN    = Color3.fromRGB(50, 42, 38),
+    TEXT   = Color3.fromRGB(230, 220, 200),
+    RED    = Color3.fromRGB(220, 60, 60),
+    GREEN  = Color3.fromRGB(90, 220, 100),
+    DARK   = Color3.fromRGB(20, 20, 20),
+}
+local FONT = Enum.Font.SpecialElite
+local TWEEN_FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+-- ---------------- state ----------------
+local grabEnabled, fireEnabled, healEnabled = false, false, false
+local hardenEnabled, kickEnabled, comboEnabled = false, false, false
+local dodgeEnabled = false
+local cartGunEnabled = false
+local lockIcons     = false
+local autoGrab      = true
+local directAim     = true     -- straight ray to target, zero sky lob
+local aimGround     = true     -- snap aim point to ground beneath target
+local highArc       = false
+local leadTarget    = true
+local teamFilter    = true
+local autoCalibrate = false
+local preferReach   = false    -- direct aim reaches across scan range without fake arc cutoffs
+local forceShot     = true
+local trajLine      = false
+local smartArc      = false    -- never auto-flip to a high sky lob
+local nearDirect    = true     -- inside nearRange: direct low-arc shot, no sky lob
+local nearRange     = 250      -- studs (flat distance)
+local learnShots    = false    -- learn speed/lead corrections from where rocks land (opt-in)
+local speedCorr     = 1.0      -- learned multiplier on launch speed (range error)
+local leadBias      = 0.0      -- learned extra lead time in seconds
+
+local launchSpeed  = 600      -- seed for lead estimate; adjustable with slider
+local projGravity  = nil      -- measured; falls back to Workspace.Gravity
+local calibrated   = false
+local maxRange     = 1000
+local latencyScale = 1.0      -- multiplier on the latency lead (slider is in %)
+-- Rock spawn point relative to HumanoidRootPart, in HRP-local space.
+-- Seed (0,3,0) matches the old LAUNCH_OFFSET_Y; lateral part is re-measured.
+local launchOffsetLocal = Vector3.new(0, 3, 0)
+
+local keys = {
+    grab = Enum.KeyCode.B,
+    fire = Enum.KeyCode.N,
+    heal = Enum.KeyCode.M,
+    lock = Enum.KeyCode.L,
+    harden = Enum.KeyCode.H,
+    kick = Enum.KeyCode.J,
+    combo = Enum.KeyCode.K,
+    dodge = Enum.KeyCode.P,
+    cartGun = Enum.KeyCode.G,
+}
+local lastRebindAt = 0
+local lastGrab, lastFire, lastHeal = 0, 0, 0
+local lastHarden, lastKick, lastCartGun = 0, 0, 0
+local ACTION_CD = 0.25
+local DODGE_INTERVAL = 0.2
+local CART_BURST_COUNT = 3
+
+local UI, T = nil, nil
+local currentTarget = nil
+local speedSlider = nil
+
+local function gravity()
+    return projGravity or Workspace.Gravity
+end
+
+local function effSpeed()
+    return launchSpeed * speedCorr
+end
+
+local function latency()
+    -- Assumption: GetNetworkPing is the one-way client<->server time.
+    local ok, p = pcall(function() return LocalPlayer:GetNetworkPing() end)
+    if ok and type(p) == "number" then return math.clamp(p, 0, 0.5) end
+    return 0
+end
+
+local function guiParent()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then return pg end
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    return CoreGui
+end
+
+-- ---------------- notification gate (no duplicate spam) ----------------
+local lastNoteText, lastNoteAt = "", 0
+local function note(title, text, important)
+    local now = os.clock()
+    if not important then
+        if text == lastNoteText and now - lastNoteAt < 6 then return end
+        if now - lastNoteAt < 1.2 then return end
+    end
+    lastNoteText, lastNoteAt = text, now
+    if UI then UI.notify(title, text) end
+end
+
+-- ---------------- floating icons ----------------
+local IconGui = Instance.new("ScreenGui")
+IconGui.Name = "ArkHub_TTSG_Icons"
+IconGui.ResetOnSpawn = false
+IconGui.IgnoreGuiInset = true
+IconGui.Parent = guiParent()
+
+local iconStrokes = {}
+local function makeIcon(name, text, y, x)
+    local b = Instance.new("TextButton")
+    b.Name = name
+    b.Size = UDim2.new(0, 52, 0, 52)
+    b.Position = UDim2.new(0, x or 8, y, 0)
+    b.BackgroundColor3 = THEME.PANEL
+    b.Text = text
+    b.TextColor3 = THEME.TEXT
+    b.Font = FONT
+    b.TextSize = 10
+    b.Visible = false
+    b.Active = true
+    b.AutoButtonColor = false
+    b.Parent = IconGui
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 12)
+    local s = Instance.new("UIStroke", b)
+    s.Thickness = 1.5
+    s.Color = THEME.ACCENT
+    table.insert(iconStrokes, s)
+    return b
+end
+
+local iconGrab = makeIcon("GrabRock", "🪨\nGRAB", 0.30)
+local iconFire = makeIcon("RockFire", "🎯\nFIRE", 0.42)
+local iconHeal = makeIcon("Heal",     "✚\nHEAL", 0.54)
+local iconHarden = makeIcon("Harden", "🛡\nHARDEN", 0.66)
+local iconKick = makeIcon("Roundhouse", "🦵\nKICK", 0.78)
+local iconCombo = makeIcon("Combo", "👊 L\nCOMBO", 0.66, 68)
+local iconDodge = makeIcon("Dodge", "🌀\nDODGE", 0.78, 68)
+local iconCartGun = makeIcon("CartGun", "🔫\nCART", 0.54, 68)
+
+local function viewport()
+    local cam = Workspace.CurrentCamera
+    return cam and cam.ViewportSize or Vector2.new(1280, 720)
+end
+
+local dragIcon, dragStart, dragPos, dragMoved = nil, nil, nil, false
+for _, ic in ipairs({iconGrab, iconFire, iconHeal, iconHarden, iconKick, iconCombo, iconDodge, iconCartGun}) do
+    ic.InputBegan:Connect(function(inp)
+        if lockIcons then return end
+        if inp.UserInputType == Enum.UserInputType.MouseButton1
+            or inp.UserInputType == Enum.UserInputType.Touch then
+            dragIcon, dragStart, dragPos, dragMoved = ic, inp.Position, ic.Position, false
+        end
+    end)
+end
+track(UserInputService.InputChanged:Connect(function(inp)
+    if not dragIcon or lockIcons then return end
+    if inp.UserInputType ~= Enum.UserInputType.MouseMovement
+        and inp.UserInputType ~= Enum.UserInputType.Touch then return end
+    local d = inp.Position - dragStart
+    if math.abs(d.X) + math.abs(d.Y) > 6 then dragMoved = true end
+    local vp = viewport()
+    local nx = math.clamp(dragPos.X.Offset + d.X, 0, math.max(0, vp.X - 52))
+    local ny = math.clamp(dragPos.Y.Scale * vp.Y + dragPos.Y.Offset + d.Y, 0, math.max(0, vp.Y - 52))
+    dragIcon.Position = UDim2.new(0, nx, 0, ny)
+end))
+track(UserInputService.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1
+        or inp.UserInputType == Enum.UserInputType.Touch then
+        dragIcon = nil
+    end
+end))
+
+local function setLock(state)
+    lockIcons = state
+    local c = state and THEME.RED or THEME.ACCENT
+    for _, s in ipairs(iconStrokes) do s.Color = c end
+end
+
+local function flash(icon, color)
+    TweenService:Create(icon, TWEEN_FAST, {BackgroundColor3 = color or THEME.ACCENT}):Play()
+    task.delay(0.18, function()
+        TweenService:Create(icon, TWEEN_FAST, {BackgroundColor3 = THEME.PANEL}):Play()
+    end)
+end
+
+-- ---------------- remote bridge ----------------
+local bridgeCache = nil
+local function getBridge()
+    if bridgeCache and bridgeCache.Parent then return bridgeCache end
+    local bn = ReplicatedStorage:FindFirstChild("BridgeNet")
+        or ReplicatedStorage:WaitForChild("BridgeNet", 5)
+    if not bn then return nil end
+    local r = bn:FindFirstChild("dataRemoteEvent") or bn:WaitForChild("dataRemoteEvent", 5)
+    if r and r:IsA("RemoteEvent") then
+        bridgeCache = r
+        return r
+    end
+    return nil
+end
+
+local function makeVec(x, y, z)
+    if vector and vector.create then
+        local ok, v = pcall(vector.create, x, y, z)
+        if ok then return v end
+    end
+    return Vector3.new(x, y, z)
+end
+
+local function send(inner)
+    local r = getBridge()
+    if not r then
+        note("Ark Hub", "BridgeNet.dataRemoteEvent missing", true)
+        return false
+    end
+    local args = { { inner, "\002" } }
+    return (pcall(function() r:FireServer(unpack(args)) end))
+end
+
+local function sendGrab()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    lastGrab = os.clock()
+    return send({
+        ["1"] = "RockThrow",
+        ["3"] = "BeastTitan",
+        ["2"] = char,
+        ["4"] = "ZekeY",
+        n = 4,
+    })
+end
+
+local function sendHeal()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    lastHeal = os.clock()
+    return send({
+        ["1"] = "Heal",
+        ["3"] = "BeastTitan",
+        ["2"] = char,
+        ["4"] = "ZekeY",
+        n = 4,
+    })
+end
+
+local function sendFemale(action)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    return send({
+        ["1"] = action,
+        ["3"] = "FemaleTitan",
+        ["2"] = char,
+        ["4"] = "AnnieL",
+        n = 4,
+    })
+end
+
+local function sendHarden()
+    lastHarden = os.clock()
+    return sendFemale("Hardening")
+end
+
+local function sendKick()
+    lastKick = os.clock()
+    return sendFemale("RHKick")
+end
+
+local function sendCartGun()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    return send({
+        ["1"] = "CartGun",
+        ["3"] = "CartTitan",
+        ["2"] = char,
+        ["4"] = "PieckF",
+        n = 4,
+    })
+end
+
+local function sendDodge()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    return send({
+        ["1"] = "Dodge",
+        ["3"] = "ArmoredTitan",
+        ["2"] = char,
+        ["5"] = makeVec(Vector3.xAxis.X, Vector3.xAxis.Y, Vector3.xAxis.Z),
+        ["4"] = "ReinerB",
+        n = 5,
+    })
+end
+
+local function isFiniteVec(v)
+    return typeof(v) == "Vector3"
+        and v.X == v.X and v.Y == v.Y and v.Z == v.Z
+        and math.abs(v.X) < 1e9 and math.abs(v.Y) < 1e9 and math.abs(v.Z) < 1e9
+end
+
+local function sendRelease(dir)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    if not isFiniteVec(dir) or dir.Magnitude < 1e-4 then return false end
+    dir = dir.Unit
+    lastFire = os.clock()
+    return send({
+        ["5"] = makeVec(dir.X, dir.Y, dir.Z),
+        n = 5,
+        ["1"] = "RockRelease",
+        ["2"] = char,
+    })
+end
+
+-- ---------------- trajectory visuals (client-side parts) ----------------
+local trajFolder = Instance.new("Folder")
+trajFolder.Name = "ArkHub_Traj"
+trajFolder.Parent = Workspace
+
+local SEG = 40
+local segs = {}
+for i = 1, SEG do
+    local p = Instance.new("Part")
+    p.Anchored = true
+    p.CanCollide = false
+    p.CanQuery = false
+    p.CanTouch = false
+    p.CastShadow = false
+    p.Material = Enum.Material.Neon
+    p.Size = Vector3.new(0.25, 0.25, 1)
+    p.Transparency = 1
+    p.Parent = trajFolder
+    segs[i] = p
+end
+local marker = Instance.new("Part")
+marker.Shape = Enum.PartType.Ball
+marker.Anchored = true
+marker.CanCollide = false
+marker.CanQuery = false
+marker.CanTouch = false
+marker.CastShadow = false
+marker.Material = Enum.Material.Neon
+marker.Size = Vector3.new(3, 3, 3)
+marker.Transparency = 1
+marker.Parent = trajFolder
+
+local trajShown = false
+local function hideTraj()
+    for i = 1, SEG do segs[i].Transparency = 1 end
+    marker.Transparency = 1
+    trajShown = false
+end
+
+local function drawTraj(origin, dir, v, g, tEnd, color, aim, straight)
+    local prev = origin
+    for i = 1, SEG do
+        local alpha = i / SEG
+        local p
+        if straight then
+            p = origin:Lerp(aim, alpha)
+        else
+            local t = tEnd * alpha
+            p = origin + dir * (v * t) - Vector3.new(0, 0.5 * g * t * t, 0)
+        end
+        local len = (p - prev).Magnitude
+        local s = segs[i]
+        if len > 0.05 then
+            s.Size = Vector3.new(0.25, 0.25, len)
+            s.CFrame = CFrame.lookAt(prev, p) * CFrame.new(0, 0, -len / 2)
+            s.Color = color
+            s.Transparency = 0.15
+        else
+            s.Transparency = 1
+        end
+        prev = p
+    end
+    marker.Position = aim
+    marker.Color = color
+    marker.Transparency = 0.35
+    trajShown = true
+end
+
+-- ---------------- raycast + target velocity tracking ----------------
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+
+local function refreshRayFilter()
+    local list = { trajFolder }
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then list[#list + 1] = p.Character end
+    end
+    rayParams.FilterDescendantsInstances = list
+end
+refreshRayFilter()
+
+-- Position-difference velocity per target. Replication is ~20Hz, so we only
+-- update on actual position change and measure dt between changes.
+local tracks = {}
+local lastFilterRefresh = 0
+track(RunService.Heartbeat:Connect(function()
+    local now = os.clock()
+    if now - lastFilterRefresh > 0.5 then
+        lastFilterRefresh = now
+        refreshRayFilter()
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local pos = hrp.Position
+                local tr = tracks[p]
+                if not tr then
+                    tracks[p] = { pos = pos, t = now, vel = Vector3.zero, hover = 3 }
+                elseif (pos - tr.pos).Magnitude > 0.05 then
+                    local dt = now - tr.t
+                    if dt > 0.008 then
+                        local raw = (pos - tr.pos) / dt
+                        if raw.Magnitude > 250 or not isFiniteVec(raw) then
+                            tr.vel = Vector3.zero          -- teleport / respawn
+                        else
+                            tr.vel = tr.vel:Lerp(raw, 0.45)
+                        end
+                    end
+                    tr.pos, tr.t = pos, now
+                elseif now - tr.t > 0.10 then
+                    -- target stopped replicating movement; decay cached velocity instead of over-leading
+                    tr.vel = tr.vel * 0.45
+                    if tr.vel.Magnitude < 0.5 then tr.vel = Vector3.zero end
+                end
+            end
+        end
+    end
+end))
+
+local function getVel(player, hrp)
+    local tr = tracks[player]
+    if tr and os.clock() - tr.t < 0.22 and isFiniteVec(tr.vel) then
+        return tr.vel
+    end
+    local av = hrp.AssemblyLinearVelocity
+    if isFiniteVec(av) and av.Magnitude <= 250 then
+        return av
+    end
+    return Vector3.zero
+end
+
+-- ---------------- auto-calibration ----------------
+-- Samples the rock for 0.45s, fits vy(t) for gravity, derives launch speed
+-- from the horizontal velocity + the direction we sent (independent of the
+-- unknown server release time), and measures lateral spawn offset.
+local calib = { armed = false, fireAt = 0, dir = nil, hrpCF = nil, origin = nil, locked = false }
+
+local function armCalibration(dir, hrpCF, origin)
+    if not autoCalibrate or directAim then return end
+    calib.armed = true
+    calib.fireAt = os.clock()
+    calib.dir = (isFiniteVec(dir) and dir.Magnitude > 1e-4) and dir.Unit or nil
+    calib.hrpCF = hrpCF
+    calib.origin = origin or (hrpCF and hrpCF.Position) or nil
+    calib.locked = false
+    local stamp = calib.fireAt
+    task.delay(1.5, function()
+        if calib.fireAt == stamp and calib.armed and not calib.locked then
+            calib.armed = false
+            note("Ark Hub", "No rock detected - calibration skipped")
+        end
+    end)
+end
+
+local function applyMeasured(speed, g)
+    local changed = false
+    if speed and speed > 20 and speed < 3000 then
+        local r = math.floor(speed * 10 + 0.5) / 10
+        if math.abs(r - launchSpeed) > 0.5 then
+            launchSpeed = r
+            speedCorr = 1.0
+            changed = true
+            if speedSlider then pcall(function() speedSlider:Set(r) end) end
+        end
+    end
+    if g and g > 20 and g < 800 then
+        if not projGravity or math.abs(projGravity - g) > 2 then
+            projGravity = g
+            changed = true
+        end
+    end
+    if changed or not calibrated then
+        calibrated = true
+        note("Ark Hub", string.format("Calibrated: %.1f studs/s - g %.0f", launchSpeed, gravity()), true)
+        if UI then UI.status({ speed = string.format("%.0f", launchSpeed) }) end
+    end
+end
+
+local function linfit(xs, ys)
+    local n = #xs
+    if n < 3 then return nil end
+    local sx, sy, sxx, sxy = 0, 0, 0, 0
+    for i = 1, n do
+        sx += xs[i]; sy += ys[i]
+        sxx += xs[i] * xs[i]; sxy += xs[i] * ys[i]
+    end
+    local den = n * sxx - sx * sx
+    if math.abs(den) < 1e-9 then return nil end
+    local slope = (n * sxy - sx * sy) / den
+    local icpt = (sy - slope * sx) / n
+    local ss = 0
+    for i = 1, n do
+        local e = ys[i] - (icpt + slope * xs[i])
+        ss += e * e
+    end
+    return slope, icpt, math.sqrt(ss / n)
+end
+
+local function measureRock(obj)
+    if calib.locked then return end
+    calib.locked = true
+    local dirSent, cf, fireAt = calib.dir, calib.hrpCF, calib.fireAt
+
+    local samples = {}
+    local tStart = os.clock()
+    while alive and obj.Parent and os.clock() - tStart < 0.45 do
+        samples[#samples + 1] = {
+            t = os.clock(), p = obj.Position, v = obj.AssemblyLinearVelocity,
+        }
+        RunService.Heartbeat:Wait()
+    end
+    if #samples < 6 then
+        calib.locked = false     -- rock vanished too fast; allow another candidate
+        return
+    end
+
+    local t0 = samples[1].t
+    local xs, vys = {}, {}
+    for i, s in ipairs(samples) do
+        xs[i] = s.t - t0
+        vys[i] = s.v.Y
+    end
+
+    -- gravity from the vy slope
+    local slope, _, rmse = linfit(xs, vys)
+    local gEst = nil
+    if slope and rmse < 4 and -slope > 20 and -slope < 800 then gEst = -slope end
+    local g = gEst or gravity()
+
+    -- horizontal speed: mean of the first 4 samples (guards against drag later on)
+    local hx, hz, n = 0, 0, math.min(4, #samples)
+    for i = 1, n do hx += samples[i].v.X; hz += samples[i].v.Z end
+    hx, hz = hx / n, hz / n
+    local hSpeed = math.sqrt(hx * hx + hz * hz)
+
+    -- drag check: compare first/last 3 horizontal speeds
+    local function hs(s) return math.sqrt(s.v.X ^ 2 + s.v.Z ^ 2) end
+    local a = (hs(samples[1]) + hs(samples[2]) + hs(samples[3])) / 3
+    local m = #samples
+    local b = (hs(samples[m]) + hs(samples[m - 1]) + hs(samples[m - 2])) / 3
+    local drag = b < a * 0.95
+
+    -- launch speed from the horizontal component and the direction we sent
+    local cosH = math.sqrt(dirSent.X ^ 2 + dirSent.Z ^ 2)
+    local speed
+    if cosH > 0.3 then
+        speed = hSpeed / cosH
+    else
+        local vy0 = (gEst and select(2, linfit(xs, vys))) or samples[1].v.Y
+        speed = Vector3.new(hx, vy0, hz).Magnitude
+    end
+
+    -- lateral spawn offset (along-track component cannot be recovered through latency)
+    if cf and speed and speed > 20 and speed < 3000 then
+        local dt = math.clamp(t0 - (fireAt + latency()), 0, 0.4)
+        local p0 = samples[1].p - dirSent * (speed * dt) + Vector3.new(0, 0.5 * g * dt * dt, 0)
+        local w = p0 - cf.Position
+        if isFiniteVec(w) and w.Magnitude < 12 then
+            local u = dirSent
+            local wPerp = w - u * w:Dot(u)
+            local wPrior = cf:VectorToWorldSpace(launchOffsetLocal)
+            local newW = wPerp + u * wPrior:Dot(u)
+            local localOff = cf:VectorToObjectSpace(newW)
+            if isFiniteVec(localOff) then
+                launchOffsetLocal = Vector3.new(
+                    math.clamp(localOff.X, -8, 8),
+                    math.clamp(localOff.Y, -2, 12),
+                    math.clamp(localOff.Z, -8, 8)
+                )
+            end
+        end
+    end
+
+    applyMeasured(speed, gEst)
+    if drag then note("Ark Hub", "Horizontal drag on rock - long shots will land short") end
+    calib.armed = false
+end
+
+track(Workspace.DescendantAdded:Connect(function(obj)
+    if not calib.armed or not autoCalibrate or calib.locked then return end
+    if not obj:IsA("BasePart") or obj.Anchored then return end
+    if obj:IsDescendantOf(trajFolder) then return end
+    if LocalPlayer.Character and obj:IsDescendantOf(LocalPlayer.Character) then return end
+    if os.clock() - calib.fireAt > 1.2 then return end
+    local model = obj:FindFirstAncestorOfClass("Model")
+    if model and model:FindFirstChildOfClass("Humanoid") then return end
+
+    task.spawn(function()
+        for _ = 1, 8 do
+            RunService.Heartbeat:Wait()
+            if not alive or not obj.Parent or calib.locked then return end
+            local v = obj.AssemblyLinearVelocity
+            if isFiniteVec(v) and v.Magnitude > 30 then
+                local nearOrigin = true
+                if calib.origin then
+                    nearOrigin = (obj.Position - calib.origin).Magnitude < 45
+                end
+                local ok = nearOrigin
+                if ok and calib.dir then
+                    local okDot, dot = pcall(function() return v.Unit:Dot(calib.dir) end)
+                    ok = okDot and dot > 0.85
+                end
+                if ok then measureRock(obj) end
+                return
+            end
+        end
+    end)
+end))
+
+-- ---------------- ballistics ----------------
+local function launchOrigin(hrp)
+    return hrp.CFrame:PointToWorldSpace(launchOffsetLocal)
+end
+
+local function maxReach(v, g, h)
+    local disc = v * v - 2 * g * h
+    if disc <= 0 then return 0 end
+    return (v / g) * math.sqrt(disc)
+end
+
+local function solveBallistic(origin, aim, v, g, high)
+    if not (isFiniteVec(origin) and isFiniteVec(aim)) or v <= 1 or g <= 1 then
+        return nil, "invalid"
+    end
+    local delta = aim - origin
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    local d = flat.Magnitude
+    if d < 0.5 then return nil, "too close" end
+    local h = delta.Y
+    local v2 = v * v
+    local disc = v2 * v2 - g * (g * d * d + 2 * h * v2)
+    if disc < 0 or disc ~= disc then return nil, "out of reach" end
+    local root = math.sqrt(disc)
+    local tanT = (v2 + (high and root or -root)) / (g * d)
+    if tanT ~= tanT then return nil, "invalid" end
+    local theta = math.atan(tanT)
+    local cosT, sinT = math.cos(theta), math.sin(theta)
+    if cosT <= 1e-4 then return nil, "vertical" end
+    local dir = (flat / d) * cosT + Vector3.new(0, sinT, 0)
+    if not isFiniteVec(dir) or dir.Magnitude < 1e-4 then return nil, "invalid" end
+    return dir.Unit, d / (v * cosT), theta
+end
+
+local function bestEffortDir(origin, aim, v, g)
+    local delta = aim - origin
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    local d = flat.Magnitude
+    if d < 0.5 then return Vector3.new(0, -1, 0) end
+    -- Keep the fallback flat/low toward the target instead of lobbing into the sky
+    local elev = math.atan2(delta.Y, d)
+    local theta = math.clamp(elev, math.rad(-45), math.rad(12))
+    local dir = (flat / d) * math.cos(theta) + Vector3.new(0, math.sin(theta), 0)
+    return (isFiniteVec(dir) and dir.Magnitude > 1e-4) and dir.Unit or Vector3.new(0, 0, -1)
+end
+
+-- Predict where the target's HRP will be `tt` seconds from now.
+-- Includes Y velocity + gravity when airborne, clamped to the floor below.
+local function predictPos(t, vel, tt)
+    local hrp, hum = t.hrp, t.hum
+    local pos = hrp.Position
+    if tt <= 0 or not isFiniteVec(vel) then return pos end
+    local tr = tracks[t.player]
+    local grounded = hum.FloorMaterial ~= Enum.Material.Air
+    local steady = grounded and math.abs(vel.Y) < 8
+    local hover = (tr and tr.hover) or 3
+
+    if grounded then
+        local hit = Workspace:Raycast(pos, Vector3.new(0, -8, 0), rayParams)
+        if hit then
+            hover = math.clamp(pos.Y - hit.Position.Y, 1.5, 6)
+            if tr then tr.hover = hover end
+        end
+    end
+
+    local fx, fz = pos.X + vel.X * tt, pos.Z + vel.Z * tt
+    local y
+    if steady then
+        y = pos.Y
+    else
+        y = pos.Y + vel.Y * tt - 0.5 * Workspace.Gravity * tt * tt
+    end
+
+    local hit = Workspace:Raycast(
+        Vector3.new(fx, math.max(pos.Y, y) + 4, fz), Vector3.new(0, -400, 0), rayParams)
+    if hit then
+        local minY = hit.Position.Y + hover
+        if steady then
+            if math.abs(minY - pos.Y) < 12 then y = minY end   -- follow slopes, ignore cliffs
+        else
+            y = math.max(y, minY)
+        end
+    end
+    return Vector3.new(fx, y, fz)
+end
+
+-- Arc selection. A low arc means a short flight, which means far less lead
+-- error, and for near targets it is a direct shot instead of a sky lob.
+-- The high arc is only used when geometry blocks the low arc (or when the
+-- manual High Arc toggle is on with Smart Arc off).
+local arcCache = {}
+
+local function arcClear(origin, dir, v, g, ft, aim)
+    local n = 20
+    local prev = origin
+    for i = 1, n do
+        local t = ft * i / n
+        local p = origin + dir * (v * t) - Vector3.new(0, 0.5 * g * t * t, 0)
+        if i >= 2 and i <= n - 2 then
+            local hit = Workspace:Raycast(prev, p - prev, rayParams)
+            if hit and (hit.Position - aim).Magnitude > 8 then return false end
+        end
+        prev = p
+    end
+    return true
+end
+
+local function chooseArc(t, origin, v, g, fresh)
+    local aim = t.hrp.Position
+    local flat = Vector3.new(aim.X - origin.X, 0, aim.Z - origin.Z).Magnitude
+    local near = nearDirect and flat <= nearRange
+    local preferLow = near or smartArc or not highArc
+    if not preferLow then return true, "high" end
+
+    local now = os.clock()
+    local c = arcCache[t.player]
+    if c and not fresh and now - c.at < 0.25 then return c.high, c.why end
+
+    local high, why = false, near and "direct" or "low"
+    local lowDir, lowFt = solveBallistic(origin, aim, v, g, false)
+    if lowDir and not arcClear(origin, lowDir, v, g, lowFt, aim) then
+        -- Never silently switch to a high sky lob; keep the direct/low trajectory
+        why = "low*"
+    end
+    arcCache[t.player] = { high = high, why = why, at = now }
+    return high, why
+end
+
+local function snapToGround(pos)
+    local hit = Workspace:Raycast(pos + Vector3.new(0, 4, 0), Vector3.new(0, -40, 0), rayParams)
+    if hit then
+        return hit.Position + Vector3.new(0, 0.5, 0)
+    end
+    return pos + Vector3.new(0, -2.5, 0)
+end
+
+-- One shared solver for firing AND the trajectory line, so the line is
+-- exactly what would be sent.
+local function computeShot(t, origin, fresh)
+    local v, g = effSpeed(), gravity()
+    local aim = aimGround and snapToGround(t.hrp.Position) or t.hrp.Position
+
+    if directAim then
+        local vel = nil
+        local used = aim
+        if leadTarget then
+            vel = getVel(t.player, t.hrp)
+            local dist = (aim - origin).Magnitude
+            local estFt = math.clamp(dist / math.max(v, 1), 0, 1.5)
+            local lat = 2 * latency() * latencyScale + leadBias
+            local pred = predictPos(t, vel, math.clamp(estFt + lat, 0, 2))
+            if isFiniteVec(pred) then
+                used = aimGround and snapToGround(pred) or pred
+            end
+        end
+        local delta = used - origin
+        if not isFiniteVec(delta) or delta.Magnitude < 0.5 then
+            return { dir = Vector3.new(0, 0, -1), ft = 0.2, aim = used,
+                     exact = true, arc = "direct", high = false, vel = vel }
+        end
+        local ft = math.clamp(delta.Magnitude / math.max(v, 1), 0.1, 4)
+        return { dir = delta.Unit, ft = ft, aim = used,
+                 exact = true, arc = aimGround and "ground" or "direct", high = false, vel = vel }
+    end
+
+    local high, why = chooseArc(t, origin, v, g, fresh)
+    local dir, ft = solveBallistic(origin, aim, v, g, high)
+    local used = aim
+    local vel = nil
+
+    if dir and leadTarget then
+        vel = getVel(t.player, t.hrp)
+        -- position data is ~1 ping old and the release lands ~1 ping late
+        local lat = 2 * latency() * latencyScale + leadBias
+        local prevFt = ft
+        for _ = 1, 12 do
+            local pred = predictPos(t, vel, math.clamp(ft + lat, 0, 4))
+            if not isFiniteVec(pred) then break end
+            local d2, ft2 = solveBallistic(origin, pred, v, g, high)
+            if not d2 then break end
+            dir, ft, used = d2, ft2, pred
+            if math.abs(ft2 - prevFt) < 0.0015 then break end
+            prevFt = ft2
+        end
+    end
+
+    if dir and isFiniteVec(dir) then
+        return { dir = dir.Unit, ft = ft, aim = used, exact = true, arc = why, high = high, vel = vel }
+    end
+    local fallbackAim = aim
+    if leadTarget then
+        local fvel = vel or getVel(t.player, t.hrp)
+        local estFt = math.clamp((aim - origin).Magnitude / math.max(v, 1), 0, 3)
+        local pred = predictPos(t, fvel, estFt)
+        if isFiniteVec(pred) then fallbackAim = pred end
+    end
+    return { dir = bestEffortDir(origin, fallbackAim, v, g), ft = nil, aim = fallbackAim,
+             exact = false, arc = "max-range", high = high, vel = vel }
+end
+
+-- ---------------- shot feedback (learns from where the rock lands) ----------------
+-- After each shot the rock is followed to impact. If it landed at a sane
+-- distance from the predicted point, the effective launch speed is nudged
+-- (range error) and the lead time is nudged (target ended up ahead/behind).
+local pendingShot = nil
+
+local function evaluateShot(rec, landP)
+    local o, aim = rec.origin, rec.shot.aim
+    local dAim = Vector3.new(aim.X - o.X, 0, aim.Z - o.Z).Magnitude
+    local dLand = Vector3.new(landP.X - o.X, 0, landP.Z - o.Z).Magnitude
+    if dAim < 20 then return end
+    local ratio = dLand / dAim
+    -- hit a wall / bounced early / flew past / bad lateral miss: not informative
+    if ratio < 0.78 or ratio > 1.28 or math.abs(landP.Y - aim.Y) > 20 then return end
+    local aimFlat = Vector3.new(aim.X - o.X, 0, aim.Z - o.Z)
+    local landFlat = Vector3.new(landP.X - o.X, 0, landP.Z - o.Z)
+    if aimFlat.Magnitude > 1 and landFlat.Magnitude > 1 then
+        if aimFlat.Unit:Dot(landFlat.Unit) < 0.92 then return end
+    end
+
+    -- range ~ v^2 at equal height, so speed error ~ sqrt(range ratio); gentle gain prevents oscillation
+    speedCorr = math.clamp(speedCorr * (1 + 0.2 * (math.sqrt(ratio) - 1)), 0.85, 1.15)
+
+    local tv, th = rec.shot.vel, rec.t.hrp
+    if tv and th.Parent then
+        local flatV = Vector3.new(tv.X, 0, tv.Z)
+        if flatV.Magnitude > 6 then
+            local cur = th.Position
+            local e = Vector3.new(cur.X - aim.X, 0, cur.Z - aim.Z)
+            local timeErr = e:Dot(flatV.Unit) / flatV.Magnitude
+            leadBias = math.clamp(leadBias + 0.15 * timeErr, -0.25, 0.3)
+        end
+    end
+    note("Ark Hub", string.format("Learned: speed x%.3f - lead %+.0fms", speedCorr, leadBias * 1000))
+end
+
+local function followRock(rec, obj)
+    local lastP, lastV = obj.Position, obj.AssemblyLinearVelocity
+    local t0 = os.clock()
+    local landP = nil
+    while alive and os.clock() - t0 < 8 do
+        RunService.Heartbeat:Wait()
+        if not obj.Parent then landP = lastP; break end
+        local p, v = obj.Position, obj.AssemblyLinearVelocity
+        if lastV.Magnitude > 60 and (v.Magnitude < lastV.Magnitude * 0.55
+            or (lastV.Y < -10 and v.Y > 0)) then
+            landP = p
+            break
+        end
+        lastP, lastV = p, v
+    end
+    if landP then evaluateShot(rec, landP) end
+end
+
+local function trackShot(shot, t, origin)
+    if not learnShots or not shot.exact then return end
+    pendingShot = { shot = shot, t = t, origin = origin, fireAt = os.clock(), claimed = false }
+end
+
+track(Workspace.DescendantAdded:Connect(function(obj)
+    local rec = pendingShot
+    if not rec or rec.claimed or not learnShots then return end
+    if not obj:IsA("BasePart") or obj.Anchored or obj:IsDescendantOf(trajFolder) then return end
+    if LocalPlayer.Character and obj:IsDescendantOf(LocalPlayer.Character) then return end
+    if os.clock() - rec.fireAt > 1.2 then return end
+    local model = obj:FindFirstAncestorOfClass("Model")
+    if model and model:FindFirstChildOfClass("Humanoid") then return end
+
+    task.spawn(function()
+        for _ = 1, 8 do
+            RunService.Heartbeat:Wait()
+            if not alive or not obj.Parent or rec.claimed then return end
+            local v = obj.AssemblyLinearVelocity
+            if isFiniteVec(v) and v.Magnitude > 30 then
+                local nearOrigin = (obj.Position - rec.origin).Magnitude < 45
+                if nearOrigin and v.Unit:Dot(rec.shot.dir) > 0.85 then
+                    rec.claimed = true
+                    if pendingShot == rec then pendingShot = nil end
+                    followRock(rec, obj)
+                end
+                return
+            end
+        end
+    end)
+end))
+
+-- ---------------- targeting + ESP ----------------
+local highlight = Instance.new("Highlight")
+highlight.Name = "ArkHub_TargetHL"
+highlight.FillColor = THEME.RED
+highlight.OutlineColor = THEME.ACCENT
+highlight.FillTransparency = 0.7
+highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+highlight.Enabled = false
+highlight.Parent = guiParent()
+
+local bb = Instance.new("BillboardGui")
+bb.Name = "ArkHub_TargetHP"
+bb.Size = UDim2.new(0, 168, 0, 48)
+bb.StudsOffset = Vector3.new(0, 3.6, 0)
+bb.AlwaysOnTop = true
+bb.Enabled = false
+bb.Parent = IconGui
+
+local bbName = Instance.new("TextLabel")
+bbName.Size = UDim2.new(1, 0, 0, 15)
+bbName.BackgroundTransparency = 1
+bbName.Font = Enum.Font.Code
+bbName.TextSize = 12
+bbName.TextColor3 = THEME.TEXT
+bbName.TextStrokeTransparency = 0.35
+bbName.Parent = bb
+
+local barBg = Instance.new("Frame")
+barBg.Size = UDim2.new(1, 0, 0, 9)
+barBg.Position = UDim2.new(0, 0, 0, 17)
+barBg.BackgroundColor3 = THEME.PANEL
+barBg.BorderSizePixel = 0
+barBg.Parent = bb
+Instance.new("UICorner", barBg).CornerRadius = UDim.new(0, 4)
+
+local barFill = Instance.new("Frame")
+barFill.Size = UDim2.new(1, 0, 1, 0)
+barFill.BackgroundColor3 = THEME.GREEN
+barFill.BorderSizePixel = 0
+barFill.Parent = barBg
+Instance.new("UICorner", barFill).CornerRadius = UDim.new(0, 4)
+
+local bbHp = Instance.new("TextLabel")
+bbHp.Size = UDim2.new(1, 0, 1, 0)
+bbHp.BackgroundTransparency = 1
+bbHp.Font = Enum.Font.Code
+bbHp.TextSize = 9
+bbHp.TextColor3 = THEME.DARK
+bbHp.Parent = barBg
+
+local bbInfo = Instance.new("TextLabel")
+bbInfo.Size = UDim2.new(1, 0, 0, 14)
+bbInfo.Position = UDim2.new(0, 0, 0, 29)
+bbInfo.BackgroundTransparency = 1
+bbInfo.Font = Enum.Font.Code
+bbInfo.TextSize = 11
+bbInfo.TextStrokeTransparency = 0.35
+bbInfo.Parent = bb
+
+local function validEnemy(player)
+    if player == LocalPlayer then return nil end
+    local char = player.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or hum.Health <= 0 then return nil end
+    if teamFilter and LocalPlayer.Team and player.Team
+        and player.Team == LocalPlayer.Team then
+        return nil
+    end
+    return char, hum, hrp
+end
+
+local function gatherTargets()
+    local myChar = LocalPlayer.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHrp then return nil, nil end
+    local origin = launchOrigin(myHrp)
+    local v, g = effSpeed(), gravity()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local char, hum, hrp = validEnemy(p)
+        if char then
+            local delta = hrp.Position - origin
+            local dist = delta.Magnitude
+            if dist <= maxRange then
+                local reach = maxReach(v, g, delta.Y)
+                local flat = Vector3.new(delta.X, 0, delta.Z).Magnitude
+                list[#list + 1] = {
+                    player = p, char = char, hum = hum, hrp = hrp,
+                    dist = dist, reach = reach, reachable = flat <= reach,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list, origin
+end
+
+local function pickTarget()
+    local list = gatherTargets()
+    if not list or #list == 0 then return nil end
+    if preferReach then
+        for _, t in ipairs(list) do
+            if t.reachable then return t end
+        end
+    end
+    return list[1]
+end
+
+local function clearEsp()
+    highlight.Enabled = false
+    highlight.Adornee = nil
+    bb.Enabled = false
+    bb.Adornee = nil
+    currentTarget = nil
+end
+
+local function updateEsp()
+    if not fireEnabled then
+        clearEsp()
+        if UI then UI.status({ target = "none", dist = "--", state = "idle" }) end
+        return
+    end
+    local t = pickTarget()
+    currentTarget = t
+    local myChar = LocalPlayer.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local reachNow = myHrp and maxReach(effSpeed(), gravity(), 0) or 0
+
+    if UI then
+        UI.status({
+            reach = string.format("%.0f", reachNow),
+            speed = string.format("%.0f", launchSpeed) .. (calibrated and "" or "?"),
+        })
+    end
+
+    if not t then
+        clearEsp()
+        if UI then UI.status({ target = "none", dist = "--", state = "no target" }) end
+        return
+    end
+
+    highlight.Adornee = t.char
+    highlight.FillColor = t.reachable and THEME.RED or Color3.fromRGB(120, 120, 130)
+    highlight.Enabled = true
+    bb.Adornee = t.hrp
+    bb.Enabled = true
+
+    local pct = math.clamp(t.hum.Health / math.max(t.hum.MaxHealth, 1), 0, 1)
+    barFill.Size = UDim2.new(pct, 0, 1, 0)
+    barFill.BackgroundColor3 = Color3.fromRGB(220 - 130 * pct, 90 + 130 * pct, 100)
+    bbName.Text = t.player.Name
+    bbHp.Text = string.format("%d/%d", math.floor(t.hum.Health), math.floor(t.hum.MaxHealth))
+    bbInfo.Text = string.format("%.0f studs · %s", t.dist, t.reachable and "IN REACH" or "OUT OF REACH")
+    bbInfo.TextColor3 = t.reachable and THEME.GREEN or THEME.RED
+
+    if UI then
+        UI.status({
+            target = t.player.Name,
+            dist = string.format("%.0f", t.dist),
+            state = t.reachable and "locked" or "out of reach",
+        })
+    end
+end
+
+-- ---------------- trajectory line update loop ----------------
+local lastTrajAt = 0
+track(RunService.Heartbeat:Connect(function()
+    if not alive then return end
+    if not (trajLine and fireEnabled) then
+        if trajShown then hideTraj() end
+        return
+    end
+    local now = os.clock()
+    if now - lastTrajAt < 1 / 30 then return end
+    lastTrajAt = now
+
+    local t = currentTarget
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not (t and hrp and t.hrp.Parent and t.hum.Health > 0) then
+        if trajShown then hideTraj() end
+        return
+    end
+
+    local origin = launchOrigin(hrp)
+    local shot = computeShot(t, origin)
+    local v, g = effSpeed(), gravity()
+
+    local tEnd
+    if shot.ft then
+        tEnd = shot.ft
+    else
+        local h = shot.aim.Y - origin.Y
+        local vy = v * shot.dir.Y
+        local disc = vy * vy - 2 * g * h
+        tEnd = (disc >= 0) and (vy + math.sqrt(disc)) / g or (vy / g)
+    end
+    tEnd = math.clamp(tEnd, 0.2, 10)
+
+    drawTraj(origin, shot.dir, v, g, tEnd,
+        shot.exact and THEME.GREEN or THEME.RED, shot.aim, directAim)
+end))
+
+-- ---------------- actions ----------------
+local function refreshTarget(cached, origin)
+    if not (cached and cached.player and cached.player.Parent) then return nil end
+    local char, hum, hrp = validEnemy(cached.player)
+    if not char then return nil end
+    local delta = hrp.Position - origin
+    local dist = delta.Magnitude
+    if dist > maxRange then return nil end
+    local reach = maxReach(effSpeed(), gravity(), delta.Y)
+    local flat = Vector3.new(delta.X, 0, delta.Z).Magnitude
+    local reachable = flat <= reach
+    if preferReach and not reachable then return nil end
+    return {
+        player = cached.player, char = char, hum = hum, hrp = hrp,
+        dist = dist, reach = reach, reachable = reachable,
+    }
+end
+
+local function fireNearest()
+    if os.clock() - lastFire < ACTION_CD then return end
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        note("Ark Hub", "No character")
+        return
+    end
+
+    local locked = currentTarget
+
+    if autoGrab and os.clock() - lastGrab > 2 then
+        sendGrab()
+        task.wait(0.12)
+        char = LocalPlayer.Character
+        hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+    end
+
+    local origin = launchOrigin(hrp)
+    -- keep the highlighted locked target if still valid and in range; fall back only if lost
+    local t = refreshTarget(locked, origin) or pickTarget()
+    if not t then
+        note("Ark Hub", "No enemy in scan range")
+        return
+    end
+
+    local shot = computeShot(t, origin, true)
+    local v, g = effSpeed(), gravity()
+
+    if not shot.exact and not forceShot then
+        note("Ark Hub", string.format("Out of reach - max %.0f, target %.0f",
+            maxReach(v, g, t.hrp.Position.Y - origin.Y), t.dist))
+        flash(iconFire, THEME.RED)
+        return
+    end
+
+    local cf = hrp.CFrame
+    if sendRelease(shot.dir) then
+        armCalibration(shot.dir, cf, origin)
+        trackShot(shot, t, origin)
+        flash(iconFire, shot.exact and THEME.ACCENT or THEME.RED)
+        if not shot.exact then
+            note("Ark Hub", string.format("Max-range shot (%.0f studs) - calibrating",
+                maxReach(v, g, t.hrp.Position.Y - origin.Y)))
+            if UI then UI.status({ state = "max-range shot" }) end
+        elseif UI then
+            UI.status({ state = string.format("%s %.0f° %.2fs", shot.arc,
+                math.deg(math.asin(math.clamp(shot.dir.Y, -1, 1))), shot.ft or 0) })
+        end
+    end
+end
+
+local function testShot()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        note("Ark Hub", "No character")
+        return
+    end
+    if autoGrab and os.clock() - lastGrab > 2 then
+        sendGrab()
+        task.wait(0.12)
+        char = LocalPlayer.Character
+        hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+    end
+    local theta = math.rad(45)
+    local flat = hrp.CFrame.LookVector
+    flat = Vector3.new(flat.X, 0, flat.Z)
+    if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+    local dir = flat.Unit * math.cos(theta) + Vector3.new(0, math.sin(theta), 0)
+    local cf = hrp.CFrame
+    if sendRelease(dir) then
+        armCalibration(dir, cf, launchOrigin(hrp))
+        flash(iconFire)
+        note("Ark Hub", "Test shot fired - measuring rock", true)
+        if UI then UI.status({ state = "calibrating" }) end
+    end
+end
+
+local function resetCalibration()
+    calibrated = false
+    projGravity = nil
+    launchSpeed = 600
+    launchOffsetLocal = Vector3.new(0, 3, 0)
+    speedCorr, leadBias = 1.0, 0.0
+    if speedSlider then pcall(function() speedSlider:Set(600) end) end
+    if UI then UI.status({ speed = "600?", state = "reset" }) end
+    note("Ark Hub", "Calibration reset - fire to re-measure", true)
+end
+
+local function doGrab()
+    if os.clock() - lastGrab < ACTION_CD then return end
+    if sendGrab() then flash(iconGrab) end
+end
+
+local function doHeal()
+    if os.clock() - lastHeal < ACTION_CD then return end
+    if sendHeal() then flash(iconHeal, THEME.GREEN) end
+end
+
+local function doHarden()
+    if os.clock() - lastHarden < ACTION_CD then return end
+    if sendHarden() then flash(iconHarden, THEME.GREEN) end
+end
+
+local function doKick()
+    if os.clock() - lastKick < ACTION_CD then return end
+    if sendKick() then flash(iconKick, THEME.RED) end
+end
+
+local function doCartGun()
+    if os.clock() - lastCartGun < ACTION_CD then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    lastCartGun = os.clock()
+    local okAny = false
+    for _ = 1, CART_BURST_COUNT do
+        if sendCartGun() then okAny = true end
+    end
+    if okAny then flash(iconCartGun, THEME.ACCENT) end
+end
+
+-- ---------------- dodge spam (ArmoredTitan / ReinerB) ----------------
+-- Fixed interval, independent of ACTION_CD: a toggle, not a tap action, so it
+-- must self-throttle to one send per DODGE_INTERVAL regardless of frame rate.
+local dodgeLoopToken = 0
+local function startDodgeLoop()
+    dodgeLoopToken += 1
+    local myToken = dodgeLoopToken
+    task.spawn(function()
+        while alive and dodgeEnabled and dodgeLoopToken == myToken do
+            local ok = sendDodge()
+            flash(iconDodge, ok and THEME.ACCENT or THEME.RED)
+            task.wait(DODGE_INTERVAL)
+        end
+    end)
+end
+
+-- ---------------- combo (Left Punch -> Right Punch) ----------------
+-- Click 1: play LeftPunch anim, fire PunchLeft the moment it ends.
+-- Click 2: play RightPunch anim, fire PunchRight the moment it ends.
+-- Clicks while an anim is still running are ignored, so Right can never
+-- start before Left has finished.
+local COMBO = {
+    { remote = "PunchLeft",  anim = "rbxassetid://12949498213", vec = {1, 1, 0}, tag = "L" },
+    { remote = "PunchRight", anim = "rbxassetid://12949504850", vec = {2, 1, 0}, tag = "R" },
+}
+local comboStep, comboBusy = 1, false
+local comboCache = { char = nil, tracks = {} }
+
+local function updateComboIcon()
+    iconCombo.Text = "👊 " .. COMBO[comboStep].tag .. "\nCOMBO"
+end
+
+local function sendPunch(def)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    return send({
+        ["1"] = def.remote,
+        ["3"] = "FemaleTitan",
+        ["2"] = char,
+        ["5"] = makeVec(def.vec[1], def.vec[2], def.vec[3]),
+        ["4"] = "AnnieL",
+        n = 5,
+    })
+end
+
+local function getComboTrack(idx)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil end
+    if comboCache.char ~= char then
+        for _, tr in pairs(comboCache.tracks) do pcall(function() tr:Stop() end) end
+        comboCache = { char = char, tracks = {} }
+    end
+    local cached = comboCache.tracks[idx]
+    if cached then return cached end
+    local animator = hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 2)
+    if not animator then return nil end
+    local anim = Instance.new("Animation")
+    anim.AnimationId = COMBO[idx].anim
+    local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+    if not ok or not track then return nil end
+    track.Priority = Enum.AnimationPriority.Action
+    track.Looped = false
+    comboCache.tracks[idx] = track
+    return track
+end
+
+local function stopCombo()
+    for _, tr in pairs(comboCache.tracks) do pcall(function() tr:Stop() end) end
+end
+
+local function doCombo()
+    if comboBusy then flash(iconCombo, THEME.RED); return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    comboBusy = true
+    local idx = comboStep
+    local def = COMBO[idx]
+    local done = false
+
+    local function finish()
+        if done then return end
+        done = true
+        if alive and LocalPlayer.Character == char then sendPunch(def) end
+        comboStep = idx % #COMBO + 1
+        comboBusy = false
+        updateComboIcon()
+    end
+
+    local track = getComboTrack(idx)
+    if not track then
+        note("Ark Hub", "Combo anim failed to load - firing remote directly", true)
+        finish()
+        return
+    end
+
+    flash(iconCombo, THEME.ACCENT)
+    local conn
+    conn = track.Stopped:Connect(function()
+        if conn then conn:Disconnect() end
+        finish()
+    end)
+    track:Play()
+
+    -- watchdog: covers a Stopped event that never arrives (death, anim cancelled)
+    local t0 = os.clock()
+    while not done and alive and os.clock() - t0 < 6 do
+        task.wait(0.05)
+        if not track.IsPlaying and os.clock() - t0 > 0.3 then break end
+    end
+    if conn then conn:Disconnect() end
+    finish()
+end
+
+-- ---------------- key handling ----------------
+local fallbackListening = false
+track(UserInputService.InputBegan:Connect(function(inp, gpe)
+    if not alive or gpe or fallbackListening then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    if os.clock() - lastRebindAt < 0.3 then return end
+    if inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    local k = inp.KeyCode
+    if k == keys.lock then
+        if T then T.lock:Set(not T.lock:Get()) end
+        return
+    end
+    if k == keys.grab and grabEnabled then doGrab()
+    elseif k == keys.fire and fireEnabled then task.spawn(fireNearest)
+    elseif k == keys.heal and healEnabled then doHeal()
+    elseif k == keys.harden and hardenEnabled then doHarden()
+    elseif k == keys.kick and kickEnabled then doKick()
+    elseif k == keys.combo and comboEnabled then task.spawn(doCombo)
+    elseif k == keys.cartGun and cartGunEnabled then doCartGun()
+    elseif k == keys.dodge then
+        if T then T.dodge:Set(not T.dodge:Get()) end
+    end
+end))
+
+local function applyGrab(s) grabEnabled = s; iconGrab.Visible = s end
+local function applyFire(s)
+    fireEnabled = s
+    iconFire.Visible = s
+    if not s then clearEsp(); hideTraj() end
+end
+local function applyHeal(s) healEnabled = s; iconHeal.Visible = s end
+local function applyHarden(s) hardenEnabled = s; iconHarden.Visible = s end
+local function applyKick(s) kickEnabled = s; iconKick.Visible = s end
+local function applyCombo(s)
+    comboEnabled = s
+    iconCombo.Visible = s
+    if not s then comboStep = 1; updateComboIcon() end
+end
+local function applyDodge(s)
+    dodgeEnabled = s
+    iconDodge.Visible = s
+    if s then startDodgeLoop() else dodgeLoopToken += 1 end
+end
+local function applyCartGun(s) cartGunEnabled = s; iconCartGun.Visible = s end
+local function applyTraj(s)
+    trajLine = s
+    if not s then hideTraj() end
+end
+
+-- ---------------- Misc tab state & auto-save config ----------------
+local TITAN_LIST = {
+    "AttackTitan",
+    "FemaleTitan",
+    "ArmoredTitan",
+    "CollossalTitan",
+    "WarhammerTitan",
+    "CartTitan",
+    "BeastTitan",
+    "JawTitan",
+}
+
+local SETTINGS_NUM_STATS = {
+    "FirstSkillCD",
+    "HeavyPunchCD",
+    "HeavyPunchDamage",
+    "PunchCD",
+    "PunchDamage",
+    "SecondSkillCD",
+    "Speed",
+}
+
+local miscConfig = {
+    nonStun = false,
+    autoApplyOnSpawn = true,
+    stats = {
+        FirstSkillCD = "",
+        HeavyPunchCD = "",
+        HeavyPunchDamage = "",
+        PunchCD = "",
+        PunchDamage = "",
+        SecondSkillCD = "",
+        Speed = "",
+    },
+    StackValue = "",
+    TitanValue = "",
+}
+
+local CONFIG_DIR = "ArkHub_TTSG"
+local CONFIG_PATH = CONFIG_DIR .. "/config.json"
+
+local function hasFs()
+    return type(writefile) == "function"
+        and type(readfile) == "function"
+        and type(isfile) == "function"
+end
+
+local function ensureConfigDir()
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        local ok, exists = pcall(isfolder, CONFIG_DIR)
+        if not ok or not exists then
+            pcall(makefolder, CONFIG_DIR)
+        end
+    end
+end
+
+local function saveConfig(silent)
+    if not hasFs() then
+        if not silent then note("Config", "Executor does not support file saving", true) end
+        return false
+    end
+    local okEnc, json = pcall(function()
+        return HttpService:JSONEncode(miscConfig)
+    end)
+    if not okEnc or type(json) ~= "string" then
+        if not silent then note("Config", "Failed to encode config JSON", true) end
+        return false
+    end
+    ensureConfigDir()
+    local okW = pcall(writefile, CONFIG_PATH, json)
+    if okW then
+        if not silent then note("Config", "Config saved to " .. CONFIG_PATH, true) end
+        return true
+    end
+    if not silent then note("Config", "Failed to write " .. CONFIG_PATH, true) end
+    return false
+end
+
+local saveToken = 0
+local function scheduleSave()
+    saveToken += 1
+    local myToken = saveToken
+    task.delay(0.35, function()
+        if alive and saveToken == myToken then
+            saveConfig(true)
+        end
+    end)
+end
+
+local function loadConfig()
+    if not hasFs() then return false end
+    local okEx, exists = pcall(isfile, CONFIG_PATH)
+    if not okEx or not exists then return false end
+    local okR, raw = pcall(readfile, CONFIG_PATH)
+    if not okR or type(raw) ~= "string" or #raw == 0 then return false end
+    local okDec, data = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if not okDec or type(data) ~= "table" then return false end
+    if type(data.nonStun) == "boolean" then miscConfig.nonStun = data.nonStun end
+    if type(data.autoApplyOnSpawn) == "boolean" then miscConfig.autoApplyOnSpawn = data.autoApplyOnSpawn end
+    if type(data.StackValue) == "string" then miscConfig.StackValue = data.StackValue end
+    if type(data.TitanValue) == "string" then miscConfig.TitanValue = data.TitanValue end
+    if type(data.stats) == "table" then
+        for _, k in ipairs(SETTINGS_NUM_STATS) do
+            if data.stats[k] ~= nil then
+                miscConfig.stats[k] = tostring(data.stats[k])
+            end
+        end
+    end
+    return true
+end
+
+local configLoaded = loadConfig()
+
+-- ---------------- model & stat resolver ----------------
+local function getMyModel()
+    local char = LocalPlayer.Character
+    if char and char.Parent then return char end
+    local byName = Workspace:FindFirstChild(LocalPlayer.Name)
+    if byName and byName:IsA("Model") then return byName end
+    return nil
+end
+
+local function findStat(model, name, inSettings)
+    if not model then return nil end
+    if inSettings then
+        local settings = model:FindFirstChild("Settings")
+        if settings then
+            local obj = settings:FindFirstChild(name)
+            if obj and obj:IsA("ValueBase") then return obj end
+        end
+    else
+        local obj = model:FindFirstChild(name)
+        if obj and obj:IsA("ValueBase") then return obj end
+    end
+    -- fallback: recursive search in player model in case hierarchy shifts
+    local rec = model:FindFirstChild(name, true)
+    if rec and rec:IsA("ValueBase") then return rec end
+    return nil
+end
+
+local function coerceValue(obj, raw)
+    if obj:IsA("NumberValue") or obj:IsA("IntValue") or obj:IsA("IntConstrainedValue") then
+        local n = tonumber(raw)
+        if not n or n ~= n or math.abs(n) == math.huge then return nil, "invalid number" end
+        if obj:IsA("IntValue") then n = math.floor(n + 0.5) end
+        return n
+    elseif obj:IsA("StringValue") then
+        return tostring(raw)
+    elseif obj:IsA("BoolValue") then
+        if type(raw) == "boolean" then return raw end
+        local s = tostring(raw):lower()
+        if s == "true" or s == "1" then return true end
+        if s == "false" or s == "0" then return false end
+        return nil, "invalid boolean"
+    end
+    return raw
+end
+
+local function setStatValue(name, rawValue, inSettings, silent)
+    local model = getMyModel()
+    if not model then
+        if not silent then note("Misc", "Player model not found in Workspace", true) end
+        return false
+    end
+    local obj = findStat(model, name, inSettings)
+    if not obj then
+        if not silent then
+            local where = inSettings and "Settings." .. name or name
+            note("Misc", where .. " not found on " .. model.Name, true)
+        end
+        return false
+    end
+    local val, err = coerceValue(obj, rawValue)
+    if err then
+        if not silent then note("Misc", name .. ": " .. err, true) end
+        return false
+    end
+    local okSet, setErr = pcall(function() obj.Value = val end)
+    if not okSet then
+        if not silent then note("Misc", "Failed to set " .. name .. ": " .. tostring(setErr), true) end
+        return false
+    end
+    if not silent then
+        note("Misc", name .. " -> " .. tostring(val), true)
+    end
+    return true
+end
+
+local function applyAllMiscStats(silent)
+    local model = getMyModel()
+    if not model then return end
+    local applied = 0
+    for _, statName in ipairs(SETTINGS_NUM_STATS) do
+        local v = miscConfig.stats[statName]
+        if v and v ~= "" and tonumber(v) ~= nil then
+            if setStatValue(statName, v, true, true) then
+                applied += 1
+            end
+        end
+    end
+    if miscConfig.StackValue ~= "" then
+        if setStatValue("StackValue", miscConfig.StackValue, false, true) then
+            applied += 1
+        end
+    end
+    if miscConfig.TitanValue ~= "" then
+        if setStatValue("TitanValue", miscConfig.TitanValue, false, true) then
+            applied += 1
+        end
+    end
+    if not silent and applied > 0 then
+        note("Misc", string.format("Applied %d saved stats to %s", applied, model.Name), true)
+    end
+end
+
+local function onNumStatChanged(statName, rawText, silent)
+    local trimmed = tostring(rawText or ""):match("^%s*(.-)%s*$") or ""
+    if trimmed == "" then
+        miscConfig.stats[statName] = ""
+        scheduleSave()
+        return
+    end
+    local n = tonumber(trimmed)
+    if not n or n ~= n or math.abs(n) == math.huge then
+        if not silent then note("Misc", statName .. ": enter a valid number", true) end
+        return
+    end
+    miscConfig.stats[statName] = trimmed
+    setStatValue(statName, n, true, silent)
+    scheduleSave()
+end
+
+local function onTitanDropdownChanged(statName, val, silent)
+    local chosen = type(val) == "table" and tostring(val[1] or "") or tostring(val or "")
+    if chosen == "" then return end
+    miscConfig[statName] = chosen
+    setStatValue(statName, chosen, false, silent)
+    scheduleSave()
+end
+
+-- ---------------- Non Stun loop (CombatValue = "Idle") ----------------
+local nonStunToken = 0
+local function startNonStunLoop()
+    nonStunToken += 1
+    local myToken = nonStunToken
+    task.spawn(function()
+        while alive and miscConfig.nonStun and nonStunToken == myToken do
+            local model = getMyModel()
+            if model then
+                local cv = findStat(model, "CombatValue", true)
+                if cv and cv.Value ~= "Idle" then
+                    pcall(function() cv.Value = "Idle" end)
+                end
+            end
+            RunService.Heartbeat:Wait()
+        end
+    end)
+end
+
+local function applyNonStun(s, silent)
+    miscConfig.nonStun = s == true
+    if miscConfig.nonStun then
+        startNonStunLoop()
+    else
+        nonStunToken += 1
+    end
+    scheduleSave()
+    if not silent then
+        note("Misc", "Non Stun: " .. (miscConfig.nonStun and "ON (CombatValue -> Idle)" or "OFF"), true)
+    end
+end
+
+local function resetMiscConfig()
+    miscConfig.nonStun = false
+    miscConfig.autoApplyOnSpawn = true
+    nonStunToken += 1
+    for _, k in ipairs(SETTINGS_NUM_STATS) do
+        miscConfig.stats[k] = ""
+    end
+    miscConfig.StackValue = ""
+    miscConfig.TitanValue = ""
+    if T and T.nonStun then pcall(function() T.nonStun:Set(false) end) end
+    if T and T.autoApply then pcall(function() T.autoApply:Set(true) end) end
+    saveConfig(true)
+    note("Config", "Misc config reset", true)
+end
+
+-- re-apply saved stats on respawn
+track(LocalPlayer.CharacterAdded:Connect(function()
+    if not alive or not miscConfig.autoApplyOnSpawn then return end
+    task.wait(1.0)
+    if not alive then return end
+    applyAllMiscStats(true)
+    if miscConfig.nonStun then startNonStunLoop() end
+end))
+
+-- ---------------- Vantix backend ----------------
+local function BuildVantix(VantixUI)
+    local Window = VantixUI:CreateWindow({
+        Title = "Ark Hub — TTSG:Remake",
+        Size = {580, 440},
+        Theme = "Vantix",
+        AccentColor = THEME.ACCENT,
+    })
+    pcall(function() Window:SetToggleKey(Enum.KeyCode.RightShift) end)
+    pcall(function() Window:SetShowOpenButton(true) end)
+
+    local tab = Window:AddTab("Main", "swords")
+    tab:AddLabel("Beast Titan — ZekeY", "info")
+
+    local tg = {}
+    tg.grab = tab:AddToggle({ Title = "Grab Rock",
+        Subtitle = "Icon + key fires RockThrow", Icon = "hand",
+        Default = false, Callback = applyGrab })
+    tg.fire = tab:AddToggle({ Title = "Rock Fire Nearest",
+        Subtitle = "Auto-calibrated lob · Highlight + HP ESP", Icon = "crosshair",
+        Default = false, Callback = applyFire })
+    tg.heal = tab:AddToggle({ Title = "Heal",
+        Subtitle = "Icon + key fires Heal", Icon = "heart-pulse",
+        Default = false, Callback = applyHeal })
+    tg.traj = tab:AddToggle({ Title = "Trajectory Line",
+        Subtitle = "Predicted arc + impact marker (needs Rock Fire on)", Icon = "trending-up",
+        Default = false, Callback = applyTraj })
+    tg.lock = tab:AddToggle({ Title = "Lock Icon Positions", Icon = "lock",
+        Default = false, Callback = setLock })
+
+    tab:AddSeparator()
+    tab:AddLabel("Keybinds", "keyboard")
+    local kh = {}
+    kh.grab = tab:AddKeybind({ Title = "Grab key", Default = keys.grab })
+    kh.fire = tab:AddKeybind({ Title = "Fire key", Default = keys.fire })
+    kh.heal = tab:AddKeybind({ Title = "Heal key", Default = keys.heal })
+    kh.lock = tab:AddKeybind({ Title = "Lock key", Default = keys.lock })
+
+    tab:AddSeparator()
+    tab:AddLabel("Ballistics", "gauge")
+    tg.directAim = tab:AddToggle({ Title = "Direct Aim (No Sky Lob)",
+        Subtitle = "Fires straight at target instead of pitching up", Icon = "crosshair",
+        Default = true, Callback = function(s) directAim = s end })
+    tg.aimGround = tab:AddToggle({ Title = "Aim At Ground",
+        Subtitle = "Lands right on the ground under the target", Icon = "arrow-down",
+        Default = true, Callback = function(s) aimGround = s end })
+    tg.autoCal = tab:AddToggle({ Title = "Auto-calibrate from rock",
+        Subtitle = "Measures real launch speed + gravity (arc mode)", Icon = "activity",
+        Default = false, Callback = function(s) autoCalibrate = s end })
+    tg.preferReach = tab:AddToggle({ Title = "Prefer reachable target",
+        Subtitle = "Skip enemies beyond max range (arc mode)", Icon = "target",
+        Default = false, Callback = function(s) preferReach = s end })
+    tg.forceShot = tab:AddToggle({ Title = "Force max-range shot",
+        Subtitle = "Fire best-effort instead of refusing", Icon = "zap",
+        Default = true, Callback = function(s) forceShot = s end })
+    tg.autoGrab = tab:AddToggle({ Title = "Auto Grab before Fire", Icon = "repeat",
+        Default = true, Callback = function(s) autoGrab = s end })
+    tg.smartArc = tab:AddToggle({ Title = "Smart Arc",
+        Subtitle = "Low/direct shot; lob only if blocked", Icon = "route",
+        Default = false, Callback = function(s) smartArc = s end })
+    tg.nearDirect = tab:AddToggle({ Title = "Direct Shot When Near",
+        Subtitle = "No sky lob inside Near Range", Icon = "crosshair",
+        Default = true, Callback = function(s) nearDirect = s end })
+    tg.learn = tab:AddToggle({ Title = "Learn From Shots",
+        Subtitle = "Self-corrects speed + lead from where rocks land", Icon = "activity",
+        Default = false, Callback = function(s) learnShots = s end })
+    tg.highArc = tab:AddToggle({ Title = "High Arc (only if Smart Arc off)", Icon = "trending-up",
+        Default = false, Callback = function(s) highArc = s end })
+    tg.lead = tab:AddToggle({ Title = "Lead moving targets", Icon = "move",
+        Default = true, Callback = function(s) leadTarget = s end })
+    tg.team = tab:AddToggle({ Title = "Team filter", Icon = "users",
+        Default = true, Callback = function(s) teamFilter = s end })
+
+    speedSlider = tab:AddSlider({ Title = "Launch Speed (lead/arc)", Icon = "gauge",
+        Min = 50, Max = 1500, Default = 600,
+        Callback = function(v) launchSpeed = v end })
+    tab:AddSlider({ Title = "Latency Comp (%)", Icon = "activity",
+        Min = 0, Max = 200, Default = 100,
+        Callback = function(v) latencyScale = v / 100 end })
+    tab:AddSlider({ Title = "Target Scan Range", Icon = "ruler",
+        Min = 50, Max = 2000, Default = 1000,
+        Callback = function(v) maxRange = v end })
+    tab:AddSlider({ Title = "Near Direct Range", Icon = "ruler",
+        Min = 20, Max = 400, Default = 250,
+        Callback = function(v) nearRange = v end })
+
+    tab:AddButton({ Title = "Test Shot", Subtitle = "Fire forward to calibrate",
+        Icon = "crosshair", ButtonText = "Fire", Callback = testShot })
+    tab:AddButton({ Title = "Reset Calibration", Icon = "refresh-cw",
+        ButtonText = "Reset", Callback = resetCalibration })
+
+    local okF, tabF = pcall(function() return Window:AddTab("Female", "shield") end)
+    local ft = (okF and tabF) or tab
+    ft:AddLabel("Female Titan — AnnieL", "info")
+    tg.harden = ft:AddToggle({ Title = "Harden",
+        Subtitle = "Icon + key fires Hardening", Icon = "shield",
+        Default = false, Callback = applyHarden })
+    tg.kick = ft:AddToggle({ Title = "Roundhouse",
+        Subtitle = "Icon + key fires RHKick", Icon = "zap",
+        Default = false, Callback = applyKick })
+    tg.combo = ft:AddToggle({ Title = "Combo (Left > Right Punch)",
+        Subtitle = "Click: anim, then remote on anim end; click again for the other hand",
+        Icon = "swords", Default = false, Callback = applyCombo })
+    ft:AddSeparator()
+    ft:AddLabel("Keybinds", "keyboard")
+    kh.harden = ft:AddKeybind({ Title = "Harden key", Default = keys.harden })
+    kh.kick = ft:AddKeybind({ Title = "Roundhouse key", Default = keys.kick })
+    kh.combo = ft:AddKeybind({ Title = "Combo key", Default = keys.combo })
+
+    local okA, ta = pcall(function() return Window:AddTab("Armored", "shield-alert") end)
+    local at = (okA and ta) or tab
+    at:AddLabel("Armored Titan — ReinerB", "info")
+    tg.dodge = at:AddToggle({ Title = "Spam Dodge",
+        Subtitle = string.format("Icon + key fires Dodge every %.1fs while on", DODGE_INTERVAL),
+        Icon = "wind", Default = false, Callback = applyDodge })
+    at:AddSeparator()
+    at:AddLabel("Keybinds", "keyboard")
+    kh.dodge = at:AddKeybind({ Title = "Spam Dodge key", Default = keys.dodge })
+
+    local okC, tc = pcall(function() return Window:AddTab("Cart", "crosshair") end)
+    local ct = (okC and tc) or tab
+    ct:AddLabel("Cart Titan — PieckF", "info")
+    tg.cartGun = ct:AddToggle({ Title = "CartGun",
+        Subtitle = string.format("Icon + key fires CartGun x%d burst", CART_BURST_COUNT),
+        Icon = "zap", Default = false, Callback = applyCartGun })
+    ct:AddSeparator()
+    ct:AddLabel("Keybinds", "keyboard")
+    kh.cartGun = ct:AddKeybind({ Title = "CartGun key", Default = keys.cartGun })
+
+    -- Misc tab (player model stats + auto-save config)
+    local okM, tm = pcall(function() return Window:AddTab("Misc", "sliders") end)
+    local mt = (okM and tm) or tab
+    mt:AddLabel("Player Model Stats & Settings", "info")
+
+    local function vantixTextbox(container, title, subtitle, default, cb)
+        local ok, h = pcall(function()
+            if type(container.AddTextbox) == "function" then
+                return container:AddTextbox({
+                    Title = title,
+                    Subtitle = subtitle,
+                    Placeholder = "Enter number...",
+                    Default = tostring(default or ""),
+                    ClearTextOnFocus = false,
+                    Callback = cb,
+                })
+            end
+        end)
+        if ok and h then return h end
+        local ok2, h2 = pcall(function()
+            if type(container.AddInput) == "function" then
+                return container:AddInput({
+                    Title = title,
+                    Subtitle = subtitle,
+                    Placeholder = "Enter number...",
+                    Default = tostring(default or ""),
+                    Value = tostring(default or ""),
+                    Callback = cb,
+                })
+            end
+        end)
+        if ok2 and h2 then return h2 end
+        return nil
+    end
+
+    local function vantixDropdown(container, title, subtitle, options, default, cb)
+        local ok, h = pcall(function()
+            if type(container.AddDropdown) == "function" then
+                return container:AddDropdown({
+                    Title = title,
+                    Subtitle = subtitle,
+                    Options = options,
+                    List = options,
+                    Values = options,
+                    Default = (default and default ~= "") and default or options[1],
+                    Multi = false,
+                    Callback = cb,
+                })
+            end
+        end)
+        if ok and h then return h end
+        return nil
+    end
+
+    tg.nonStun = mt:AddToggle({
+        Title = "Non Stun",
+        Subtitle = "Loop Settings.CombatValue = Idle",
+        Icon = "shield",
+        Default = miscConfig.nonStun,
+        Callback = function(s) applyNonStun(s) end,
+    })
+
+    mt:AddSeparator()
+    mt:AddLabel("Settings Folder Values", "settings")
+
+    for _, def in ipairs({
+        { "FirstSkillCD",     "First Skill CD",     "Sets Settings.FirstSkillCD" },
+        { "HeavyPunchCD",     "Heavy Punch CD",     "Sets Settings.HeavyPunchCD" },
+        { "HeavyPunchDamage", "Heavy Punch Damage", "Sets Settings.HeavyPunchDamage" },
+        { "PunchCD",          "Punch CD",           "Sets Settings.PunchCD" },
+        { "PunchDamage",      "Punch Damage",       "Sets Settings.PunchDamage" },
+        { "SecondSkillCD",    "Second Skill CD",    "Sets Settings.SecondSkillCD" },
+        { "Speed",            "Speed",              "Sets Settings.Speed" },
+    }) do
+        local statName = def[1]
+        vantixTextbox(mt, def[2], def[3], miscConfig.stats[statName], function(text)
+            onNumStatChanged(statName, text)
+        end)
+    end
+
+    mt:AddSeparator()
+    mt:AddLabel("Titan & Stack Values", "users")
+
+    vantixDropdown(mt, "StackValue", "Sets model.StackValue", TITAN_LIST, miscConfig.StackValue, function(val)
+        onTitanDropdownChanged("StackValue", val)
+    end)
+    vantixDropdown(mt, "TitanValue", "Sets model.TitanValue", TITAN_LIST, miscConfig.TitanValue, function(val)
+        onTitanDropdownChanged("TitanValue", val)
+    end)
+
+    mt:AddSeparator()
+    mt:AddLabel("Config (Auto-Save)", "save")
+
+    tg.autoApply = mt:AddToggle({
+        Title = "Auto Apply on Respawn",
+        Subtitle = "Re-applies saved stats when your character spawns",
+        Icon = "refresh-cw",
+        Default = miscConfig.autoApplyOnSpawn,
+        Callback = function(s)
+            miscConfig.autoApplyOnSpawn = s == true
+            scheduleSave()
+            note("Config", "Auto Apply on Respawn: " .. (miscConfig.autoApplyOnSpawn and "ON" or "OFF"), true)
+        end,
+    })
+    mt:AddButton({
+        Title = "Apply All Stats Now",
+        Subtitle = "Writes all saved Misc values to your model",
+        Icon = "check",
+        ButtonText = "Apply",
+        Callback = function() applyAllMiscStats(false) end,
+    })
+    mt:AddButton({
+        Title = "Save Config Now",
+        Subtitle = CONFIG_PATH,
+        Icon = "save",
+        ButtonText = "Save",
+        Callback = function() saveConfig(false) end,
+    })
+    mt:AddButton({
+        Title = "Reset Misc Config",
+        Subtitle = "Clears saved Misc values",
+        Icon = "trash-2",
+        ButtonText = "Reset",
+        Callback = resetMiscConfig,
+    })
+
+    local setters = {}
+    local panel
+    local okPanel = pcall(function()
+        panel = VantixUI:CreateNewWindow({
+            Title = "Ark Hub • Target", Size = {196},
+            Minimizable = true, Layout = "Vertical",
+        })
+        for _, def in ipairs({
+            { "target", "Target", "none" },
+            { "dist",   "Dist",   "--" },
+            { "reach",  "Reach",  "--" },
+            { "speed",  "Speed",  "300?" },
+            { "state",  "State",  "idle" },
+        }) do
+            local row = panel:AddRow(def[2], { AccentKey = "white" })
+            row:Set(def[3])
+            setters[def[1]] = function(t) row:Set(t) end
+        end
+    end)
+    if not okPanel then
+        for _, def in ipairs({
+            { "target", "Target" }, { "dist", "Dist" }, { "reach", "Reach" },
+            { "speed", "Speed" }, { "state", "State" },
+        }) do
+            local l = tab:AddLabel(def[2] .. ": --", "activity")
+            setters[def[1]] = function(t) l:Set(def[2] .. ": " .. t) end
+        end
+    end
+
+    return {
+        toggles = tg, keys = kh,
+        status = function(f)
+            for k, v in pairs(f) do
+                if setters[k] then setters[k](v) end
+            end
+        end,
+        notify = function(title, text)
+            pcall(function()
+                Window:Notify({ Title = title, Text = text, Icon = "shield", Duration = 3 })
+            end)
+        end,
+        destroy = function()
+            pcall(function() if panel then panel:Destroy() end end)
+            pcall(function() Window:Destroy() end)
+        end,
+    }
+end
+
+-- ---------------- native fallback backend ----------------
+local function BuildFallback()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ArkHub_TTSG_Fallback"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.Parent = guiParent()
+
+    local vp = viewport()
+    local w = math.min(470, vp.X - 20)
+    local h = math.min(400, vp.Y - 40)
+
+    local main = Instance.new("Frame")
+    main.Size = UDim2.new(0, w, 0, h)
+    main.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2)
+    main.BackgroundColor3 = THEME.BG
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.ClipsDescendants = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+    local st = Instance.new("UIStroke", main)
+    st.Thickness = 2
+    st.Color = THEME.ACCENT
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, 0, 0, 30)
+    bar.BackgroundColor3 = Color3.fromRGB(18, 15, 14)
+    bar.BorderSizePixel = 0
+    bar.Parent = main
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(0.7, 0, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "Ark Hub — TTSG:Remake"
+    title.TextColor3 = THEME.ACCENT
+    title.TextSize = 11
+    title.Font = FONT
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = bar
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size = UDim2.new(0, 24, 0, 24)
+    minBtn.Position = UDim2.new(1, -28, 0, 3)
+    minBtn.BackgroundTransparency = 1
+    minBtn.Text = "-"
+    minBtn.TextColor3 = THEME.ACCENT
+    minBtn.TextSize = 18
+    minBtn.Font = Enum.Font.SourceSansBold
+    minBtn.Parent = bar
+
+    local strip = Instance.new("Frame")
+    strip.Size = UDim2.new(1, 0, 0, 32)
+    strip.Position = UDim2.new(0, 0, 0, 30)
+    strip.BackgroundColor3 = THEME.PANEL
+    strip.BorderSizePixel = 0
+    strip.Parent = main
+    local statusLabels = {}
+    local order = { "target", "dist", "reach", "speed", "state" }
+    local names = { target = "Target", dist = "Dist", reach = "Reach", speed = "Speed", state = "State" }
+    for i, k in ipairs(order) do
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1 / #order, -4, 1, 0)
+        l.Position = UDim2.new((i - 1) / #order, 3, 0, 0)
+        l.BackgroundTransparency = 1
+        l.Text = names[k] .. "\n--"
+        l.TextColor3 = THEME.TEXT
+        l.TextSize = 9
+        l.Font = Enum.Font.Code
+        l.TextWrapped = true
+        l.Parent = strip
+        statusLabels[k] = { label = l, name = names[k] }
+    end
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, -62)
+    page.Position = UDim2.new(0, 0, 0, 62)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 4
+    page.ScrollBarImageColor3 = THEME.ACCENT
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.Parent = main
+    local lay = Instance.new("UIListLayout", page)
+    lay.Padding = UDim.new(0, 6)
+    lay.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    local pad = Instance.new("UIPadding", page)
+    pad.PaddingTop = UDim.new(0, 8)
+    pad.PaddingBottom = UDim.new(0, 10)
+
+    local function rowBase(text)
+        local r = Instance.new("Frame")
+        r.Size = UDim2.new(0.94, 0, 0, 30)
+        r.BackgroundColor3 = THEME.PANEL
+        r.BorderSizePixel = 0
+        r.Parent = page
+        Instance.new("UICorner", r).CornerRadius = UDim.new(0, 5)
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(0.62, 0, 1, 0)
+        l.Position = UDim2.new(0, 8, 0, 0)
+        l.BackgroundTransparency = 1
+        l.Text = text
+        l.TextColor3 = THEME.TEXT
+        l.Font = FONT
+        l.TextSize = 9
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Parent = r
+        return r
+    end
+    local function toggleRow(text, default, cb)
+        local r = rowBase(text)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.33, -6, 0.72, 0)
+        b.Position = UDim2.new(0.66, 0, 0.14, 0)
+        b.Font = FONT
+        b.TextSize = 9
+        b.AutoButtonColor = false
+        b.Parent = r
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        local state = default == true
+        local function render()
+            b.Text = state and "ON" or "OFF"
+            b.BackgroundColor3 = state and THEME.ACCENT or THEME.BTN
+            b.TextColor3 = state and THEME.DARK or THEME.TEXT
+        end
+        render()
+        local hd = {}
+        function hd:Set(_, v)
+            v = v == true
+            if v == state then return end
+            state = v; render(); cb(v)
+        end
+        function hd:Get() return state end
+        b.MouseButton1Click:Connect(function() hd:Set(not state) end)
+        return hd
+    end
+    local function inputRow(text, default, minV, maxV, cb)
+        local r = rowBase(text)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(0.33, -6, 0.72, 0)
+        box.Position = UDim2.new(0.66, 0, 0.14, 0)
+        box.BackgroundColor3 = THEME.BTN
+        box.Text = tostring(default)
+        box.TextColor3 = THEME.TEXT
+        box.Font = Enum.Font.Code
+        box.TextSize = 10
+        box.ClearTextOnFocus = false
+        box.Parent = r
+        Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+        local value = default
+        local function apply(v)
+            value = math.clamp(v, minV, maxV)
+            box.Text = tostring(value)
+            cb(value)
+        end
+        box.FocusLost:Connect(function()
+            local n = tonumber(box.Text)
+            if n then apply(n) else box.Text = tostring(value) end
+        end)
+        return { Set = function(_, v) apply(tonumber(v) or value) end,
+                 Get = function() return value end }
+    end
+    local function buttonRow(text, btnText, cb)
+        local r = rowBase(text)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.33, -6, 0.72, 0)
+        b.Position = UDim2.new(0.66, 0, 0.14, 0)
+        b.BackgroundColor3 = THEME.BTN
+        b.Text = btnText
+        b.TextColor3 = THEME.ACCENT
+        b.Font = FONT
+        b.TextSize = 9
+        b.AutoButtonColor = false
+        b.Parent = r
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        b.MouseButton1Click:Connect(cb)
+    end
+    local function labelRow(text)
+        local r = rowBase(text)
+        local l = r:FindFirstChildOfClass("TextLabel")
+        l.Size = UDim2.new(1, -16, 1, 0)
+        l.TextColor3 = THEME.ACCENT
+        return { Set = function(_, t) l.Text = t end }
+    end
+    local function keyRow(text, name)
+        local r = rowBase(text)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.33, -6, 0.72, 0)
+        b.Position = UDim2.new(0.66, 0, 0.14, 0)
+        b.BackgroundColor3 = THEME.BTN
+        b.Text = keys[name].Name
+        b.TextColor3 = THEME.ACCENT
+        b.Font = FONT
+        b.TextSize = 9
+        b.AutoButtonColor = false
+        b.Parent = r
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        local changed = Instance.new("BindableEvent")
+        b.MouseButton1Click:Connect(function()
+            fallbackListening = true
+            b.Text = "..."
+        end)
+        track(UserInputService.InputBegan:Connect(function(inp)
+            if not fallbackListening then return end
+            if inp.UserInputType == Enum.UserInputType.Keyboard then
+                if inp.KeyCode ~= Enum.KeyCode.Escape then
+                    keys[name] = inp.KeyCode
+                    lastRebindAt = os.clock()
+                    changed:Fire(inp.KeyCode)
+                end
+                b.Text = keys[name].Name
+                fallbackListening = false
+            end
+        end))
+        return { Get = function() return keys[name] end,
+                 Set = function(_, k) keys[name] = k; b.Text = k.Name; changed:Fire(k) end,
+                 Changed = changed.Event }
+    end
+
+    labelRow("Beast Titan — ZekeY")
+    local tg = {}
+    tg.grab = toggleRow("Grab Rock:", false, applyGrab)
+    tg.fire = toggleRow("Rock Fire Nearest:", false, applyFire)
+    tg.heal = toggleRow("Heal:", false, applyHeal)
+    tg.traj = toggleRow("Trajectory Line:", false, applyTraj)
+    tg.lock = toggleRow("Lock Icon Positions:", false, setLock)
+    labelRow("Keybinds")
+    local kh = {
+        grab = keyRow("Grab key:", "grab"),
+        fire = keyRow("Fire key:", "fire"),
+        heal = keyRow("Heal key:", "heal"),
+        lock = keyRow("Lock key:", "lock"),
+    }
+    labelRow("Female Titan — AnnieL")
+    tg.harden = toggleRow("Harden:", false, applyHarden)
+    tg.kick = toggleRow("Roundhouse:", false, applyKick)
+    tg.combo = toggleRow("Combo (L > R punch):", false, applyCombo)
+    kh.harden = keyRow("Harden key:", "harden")
+    kh.kick = keyRow("Roundhouse key:", "kick")
+    kh.combo = keyRow("Combo key:", "combo")
+    labelRow("Armored Titan — ReinerB")
+    tg.dodge = toggleRow(string.format("Spam Dodge (every %.1fs):", DODGE_INTERVAL), false, applyDodge)
+    kh.dodge = keyRow("Spam Dodge key:", "dodge")
+    labelRow("Cart Titan — PieckF")
+    tg.cartGun = toggleRow(string.format("CartGun (x%d burst):", CART_BURST_COUNT), false, applyCartGun)
+    kh.cartGun = keyRow("CartGun key:", "cartGun")
+    labelRow("Ballistics")
+    tg.directAim = toggleRow("Direct Aim (No Sky Lob):", true, function(s) directAim = s end)
+    tg.aimGround = toggleRow("Aim At Ground:", true, function(s) aimGround = s end)
+    tg.autoCal = toggleRow("Auto-calibrate from rock:", false, function(s) autoCalibrate = s end)
+    tg.preferReach = toggleRow("Prefer reachable target:", false, function(s) preferReach = s end)
+    tg.forceShot = toggleRow("Force max-range shot:", true, function(s) forceShot = s end)
+    tg.autoGrab = toggleRow("Auto Grab before Fire:", true, function(s) autoGrab = s end)
+    tg.smartArc = toggleRow("Smart Arc (low unless blocked):", false, function(s) smartArc = s end)
+    tg.nearDirect = toggleRow("Direct shot when near:", true, function(s) nearDirect = s end)
+    tg.learn = toggleRow("Learn from shots:", false, function(s) learnShots = s end)
+    tg.highArc = toggleRow("High Arc (if Smart Arc off):", false, function(s) highArc = s end)
+    tg.lead = toggleRow("Lead moving targets:", true, function(s) leadTarget = s end)
+    tg.team = toggleRow("Team filter:", true, function(s) teamFilter = s end)
+    speedSlider = inputRow("Launch Speed:", 600, 50, 1500, function(v) launchSpeed = v end)
+    inputRow("Latency Comp (%):", 100, 0, 200, function(v) latencyScale = v / 100 end)
+    inputRow("Target Scan Range:", 1000, 50, 2000, function(v) maxRange = v end)
+    inputRow("Near Direct Range:", 250, 20, 400, function(v) nearRange = v end)
+    buttonRow("Test Shot (calibrate):", "Fire", testShot)
+    buttonRow("Reset Calibration:", "Reset", resetCalibration)
+
+    local function textRow(text, default, cb)
+        local r = rowBase(text)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(0.33, -6, 0.72, 0)
+        box.Position = UDim2.new(0.66, 0, 0.14, 0)
+        box.BackgroundColor3 = THEME.BTN
+        box.Text = tostring(default or "")
+        box.PlaceholderText = "number"
+        box.TextColor3 = THEME.TEXT
+        box.Font = Enum.Font.Code
+        box.TextSize = 10
+        box.ClearTextOnFocus = false
+        box.Parent = r
+        Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+        box.FocusLost:Connect(function()
+            cb(box.Text)
+        end)
+        return {
+            Set = function(_, v) box.Text = tostring(v or "") end,
+            Get = function() return box.Text end,
+        }
+    end
+    local function dropdownRow(text, options, default, cb)
+        local r = rowBase(text)
+        local idx = 1
+        for i, opt in ipairs(options) do
+            if opt == default then idx = i; break end
+        end
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.33, -6, 0.72, 0)
+        b.Position = UDim2.new(0.66, 0, 0.14, 0)
+        b.BackgroundColor3 = THEME.BTN
+        b.Text = (default and default ~= "") and default or "Select..."
+        b.TextColor3 = THEME.ACCENT
+        b.Font = FONT
+        b.TextSize = 8
+        b.TextTruncate = Enum.TextTruncate.AtEnd
+        b.AutoButtonColor = false
+        b.Parent = r
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        b.MouseButton1Click:Connect(function()
+            idx = (idx % #options) + 1
+            local chosen = options[idx]
+            b.Text = chosen
+            cb(chosen)
+        end)
+        return {
+            Set = function(_, v)
+                for i, opt in ipairs(options) do
+                    if opt == v then idx = i; b.Text = opt; break end
+                end
+            end,
+            Get = function() return options[idx] end,
+        }
+    end
+
+    labelRow("Misc — Player Stats")
+    tg.nonStun = toggleRow("Non Stun (Idle loop):", miscConfig.nonStun, function(s) applyNonStun(s) end)
+    for _, def in ipairs({
+        { "FirstSkillCD",     "FirstSkillCD:" },
+        { "HeavyPunchCD",     "HeavyPunchCD:" },
+        { "HeavyPunchDamage", "HeavyPunchDamage:" },
+        { "PunchCD",          "PunchCD:" },
+        { "PunchDamage",      "PunchDamage:" },
+        { "SecondSkillCD",    "SecondSkillCD:" },
+        { "Speed",            "Speed:" },
+    }) do
+        local statName = def[1]
+        textRow(def[2], miscConfig.stats[statName], function(txt)
+            onNumStatChanged(statName, txt)
+        end)
+    end
+    dropdownRow("StackValue:", TITAN_LIST, miscConfig.StackValue, function(v)
+        onTitanDropdownChanged("StackValue", v)
+    end)
+    dropdownRow("TitanValue:", TITAN_LIST, miscConfig.TitanValue, function(v)
+        onTitanDropdownChanged("TitanValue", v)
+    end)
+    tg.autoApply = toggleRow("Auto Apply on Spawn:", miscConfig.autoApplyOnSpawn, function(s)
+        miscConfig.autoApplyOnSpawn = s == true
+        scheduleSave()
+    end)
+    buttonRow("Apply All Stats:", "Apply", function() applyAllMiscStats(false) end)
+    buttonRow("Save Config:", "Save", function() saveConfig(false) end)
+    buttonRow("Reset Misc Config:", "Reset", resetMiscConfig)
+
+    local dragging, dStart, dPos = false, nil, nil
+    bar.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1
+            or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging, dStart, dPos = true, inp.Position, main.Position
+        end
+    end)
+    track(UserInputService.InputChanged:Connect(function(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement
+            or inp.UserInputType == Enum.UserInputType.Touch) then
+            local d = inp.Position - dStart
+            main.Position = UDim2.new(dPos.X.Scale, dPos.X.Offset + d.X,
+                dPos.Y.Scale, dPos.Y.Offset + d.Y)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1
+            or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        page.Visible = not minimized
+        strip.Visible = not minimized
+        TweenService:Create(main, TWEEN_FAST, {
+            Size = minimized and UDim2.new(0, w, 0, 30) or UDim2.new(0, w, 0, h),
+        }):Play()
+    end)
+
+    local toast = Instance.new("TextLabel")
+    toast.Size = UDim2.new(0.94, 0, 0, 24)
+    toast.Position = UDim2.new(0.03, 0, 1, -28)
+    toast.BackgroundColor3 = THEME.PANEL
+    toast.BackgroundTransparency = 0.1
+    toast.TextColor3 = THEME.ACCENT
+    toast.Font = FONT
+    toast.TextSize = 9
+    toast.TextWrapped = true
+    toast.Visible = false
+    toast.Parent = main
+    Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 5)
+    local toastToken = 0
+
+    return {
+        toggles = tg, keys = kh,
+        status = function(f)
+            for k, v in pairs(f) do
+                local e = statusLabels[k]
+                if e then e.label.Text = e.name .. "\n" .. v end
+            end
+        end,
+        notify = function(t, x)
+            toastToken += 1
+            local my = toastToken
+            toast.Text = t .. " — " .. x
+            toast.Visible = true
+            task.delay(3, function()
+                if toastToken == my then toast.Visible = false end
+            end)
+        end,
+        destroy = function() gui:Destroy() end,
+    }
+end
+
+-- ---------------- loader ----------------
+local URLS = {
+    "https://raw.githubusercontent.com/Snipez-Dev/Vantix/refs/heads/main/VantixUI6",
+    "https://raw.githubusercontent.com/Snipez-Dev/Vantix/main/VantixUI6",
+    "https://cdn.jsdelivr.net/gh/Snipez-Dev/Vantix@main/VantixUI6",
+}
+local function httpGet(url)
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" and #body > 0 then return body end
+    ok, body = pcall(function() return game:HttpGetAsync(url) end)
+    if ok and type(body) == "string" and #body > 0 then return body end
+    local req = (syn and syn.request) or (http and http.request)
+        or http_request or request or (fluxus and fluxus.request)
+    if req then
+        ok, body = pcall(function()
+            local r = req({ Url = url, Method = "GET" })
+            return r and (r.Body or r.body)
+        end)
+        if ok and type(body) == "string" and #body > 0 then return body end
+    end
+    return nil
+end
+local function loadVantix()
+    if type(loadstring) ~= "function" then return nil end
+    for _, url in ipairs(URLS) do
+        local body = httpGet(url)
+        if body and #body > 10000 and body:find("CreateWindow", 1, true) then
+            local chunk = loadstring(body)
+            if chunk then
+                local ok, lib = pcall(chunk)
+                if ok and type(lib) == "table" and type(lib.CreateWindow) == "function" then
+                    return lib
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local lib = loadVantix()
+local backend
+if lib then
+    local ok, controls = pcall(BuildVantix, lib)
+    if ok and controls then
+        UI, backend = controls, "Vantix"
+    else
+        warn("[Ark Hub] Vantix build failed: " .. tostring(controls))
+    end
+end
+if not UI then
+    UI, backend = BuildFallback(), "fallback"
+end
+T = UI.toggles
+
+for name, handle in pairs(UI.keys) do
+    if handle.Changed then
+        handle.Changed:Connect(function(k)
+            if typeof(k) == "EnumItem" and k ~= Enum.KeyCode.Unknown then
+                keys[name] = k
+                lastRebindAt = os.clock()
+            end
+        end)
+    end
+end
+
+iconGrab.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    doGrab()
+end)
+iconFire.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    task.spawn(fireNearest)
+end)
+iconHeal.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    doHeal()
+end)
+iconHarden.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    doHarden()
+end)
+iconKick.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    doKick()
+end)
+iconCombo.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    task.spawn(doCombo)
+end)
+iconDodge.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    if T then T.dodge:Set(not T.dodge:Get()) end
+end)
+iconCartGun.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    doCartGun()
+end)
+
+task.spawn(function()
+    while alive do
+        if fireEnabled then
+            pcall(updateEsp)
+        end
+        task.wait(0.12)
+    end
+end)
+
+track(Players.PlayerRemoving:Connect(function(p)
+    tracks[p] = nil
+    if currentTarget and currentTarget.player == p then clearEsp() end
+end))
+
+genv.__ARKHUB_TTSG_CLEANUP = function()
+    alive = false
+    dodgeEnabled = false
+    dodgeLoopToken += 1
+    miscConfig.nonStun = false
+    nonStunToken += 1
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    clearEsp()
+    pcall(stopCombo)
+    pcall(function() trajFolder:Destroy() end)
+    highlight:Destroy()
+    bb:Destroy()
+    if UI then pcall(UI.destroy) end
+    IconGui:Destroy()
+end
+
+UI.status({ target = "none", dist = "--", reach = "--", speed = "600", state = "idle" })
+if configLoaded then
+    task.defer(function()
+        applyAllMiscStats(true)
+        if miscConfig.nonStun then startNonStunLoop() end
+    end)
+end
+
+UI.notify("Ark Hub", "Loaded (" .. backend .. ")" .. (configLoaded and " · Config restored" or "") .. ". Fire once - it measures the rock itself.")
