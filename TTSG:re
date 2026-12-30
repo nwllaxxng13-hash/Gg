@@ -28,7 +28,6 @@ local Workspace         = getService("Workspace")
 local ReplicatedStorage = getService("ReplicatedStorage")
 local RunService        = getService("RunService")
 local CoreGui           = getService("CoreGui")
-local HttpService       = getService("HttpService")
 local LocalPlayer       = Players.LocalPlayer
 
 local genv = (getgenv and getgenv()) or _G
@@ -59,6 +58,7 @@ local grabEnabled, fireEnabled, healEnabled = false, false, false
 local hardenEnabled, kickEnabled, comboEnabled = false, false, false
 local dodgeEnabled = false
 local cartGunEnabled = false
+local Ext = { crushedEnabled = false, lastCrushed = 0, SPEED = 600, G = Workspace.Gravity, PING_K = 2, ROCK_NAME = "Rock" }
 local lockIcons     = false
 local autoGrab      = true
 local directAim     = true     -- straight ray to target, zero sky lob
@@ -66,7 +66,7 @@ local aimGround     = true     -- snap aim point to ground beneath target
 local highArc       = false
 local leadTarget    = true
 local teamFilter    = true
-local autoCalibrate = false
+local autoCalibrate = true
 local preferReach   = false    -- direct aim reaches across scan range without fake arc cutoffs
 local forceShot     = true
 local trajLine      = false
@@ -183,6 +183,8 @@ local iconKick = makeIcon("Roundhouse", "🦵\nKICK", 0.78)
 local iconCombo = makeIcon("Combo", "👊 L\nCOMBO", 0.66, 68)
 local iconDodge = makeIcon("Dodge", "🌀\nDODGE", 0.78, 68)
 local iconCartGun = makeIcon("CartGun", "🔫\nCART", 0.54, 68)
+Ext.iconCrushed = makeIcon("CrushedRock", "💥\nCRUSH", 0.42, 68)
+Ext.allIcons = {iconGrab, iconFire, iconHeal, iconHarden, iconKick, iconCombo, iconDodge, iconCartGun, Ext.iconCrushed}
 
 local function viewport()
     local cam = Workspace.CurrentCamera
@@ -190,7 +192,7 @@ local function viewport()
 end
 
 local dragIcon, dragStart, dragPos, dragMoved = nil, nil, nil, false
-for _, ic in ipairs({iconGrab, iconFire, iconHeal, iconHarden, iconKick, iconCombo, iconDodge, iconCartGun}) do
+for _, ic in ipairs(Ext.allIcons) do
     ic.InputBegan:Connect(function(inp)
         if lockIcons then return end
         if inp.UserInputType == Enum.UserInputType.MouseButton1
@@ -213,6 +215,9 @@ end))
 track(UserInputService.InputEnded:Connect(function(inp)
     if inp.UserInputType == Enum.UserInputType.MouseButton1
         or inp.UserInputType == Enum.UserInputType.Touch then
+        if dragIcon and dragMoved and Ext.saveIcon then
+            Ext.saveIcon(dragIcon)
+        end
         dragIcon = nil
     end
 end))
@@ -269,6 +274,19 @@ local function sendGrab()
     lastGrab = os.clock()
     return send({
         ["1"] = "RockThrow",
+        ["3"] = "BeastTitan",
+        ["2"] = char,
+        ["4"] = "ZekeY",
+        n = 4,
+    })
+end
+
+function Ext.sendCrushed()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    Ext.lastCrushed = os.clock()
+    return send({
+        ["1"] = "CrushedRockThrow",
         ["3"] = "BeastTitan",
         ["2"] = char,
         ["4"] = "ZekeY",
@@ -496,7 +514,7 @@ end
 local calib = { armed = false, fireAt = 0, dir = nil, hrpCF = nil, origin = nil, locked = false }
 
 local function armCalibration(dir, hrpCF, origin)
-    if not autoCalibrate or directAim then return end
+    if not autoCalibrate then return end
     calib.armed = true
     calib.fireAt = os.clock()
     calib.dir = (isFiniteVec(dir) and dir.Magnitude > 1e-4) and dir.Unit or nil
@@ -636,6 +654,7 @@ local function measureRock(obj)
     calib.armed = false
 end
 
+local measure
 track(Workspace.DescendantAdded:Connect(function(obj)
     if not calib.armed or not autoCalibrate or calib.locked then return end
     if not obj:IsA("BasePart") or obj.Anchored then return end
@@ -660,7 +679,10 @@ track(Workspace.DescendantAdded:Connect(function(obj)
                     local okDot, dot = pcall(function() return v.Unit:Dot(calib.dir) end)
                     ok = okDot and dot > 0.85
                 end
-                if ok then measureRock(obj) end
+                if ok then
+                    if measure and calib.dir then task.spawn(measure, obj, calib.dir) end
+                    measureRock(obj)
+                end
                 return
             end
         end
@@ -1119,6 +1141,80 @@ local function updateEsp()
     end
 end
 
+-- ---------------- ballistic aim + held-rock state ----------------
+-- SPEED (600 unmeasured), G, PING_K live in Ext
+
+local function solve(o, a, _high)
+    local d = a - o
+    local x, v2 = math.sqrt(d.X*d.X + d.Z*d.Z), Ext.SPEED*Ext.SPEED
+    if x < 0.5 then return end
+    local disc = v2*v2 - Ext.G*(Ext.G*x*x + 2*d.Y*v2)
+    local tan
+    if disc >= 0 then
+        tan = (v2 - math.sqrt(disc)) / (Ext.G*x)
+        -- cap max upward angle so far ground shots keep a gentle curve, never sky lob
+        local maxTan = math.tan(math.rad(28))
+        if tan > maxTan then tan = maxTan end
+    else
+        -- past exact range: stay low toward target with a slight upward curve
+        local baseAngle = math.atan2(d.Y, x)
+        local lift = math.rad(math.min(18, x / 100))
+        local angle = math.clamp(baseAngle + lift, math.rad(-45), math.rad(28))
+        tan = math.tan(angle)
+    end
+    local cos = 1/math.sqrt(1 + tan*tan)
+    return Vector3.new(d.X/x*cos, tan*cos, d.Z/x*cos), x/(Ext.SPEED*cos)
+end
+
+local function aimAt(o, t, high)
+    local vel = leadTarget and getVel(t.player, t.hrp) or Vector3.zero
+    local lat = LocalPlayer:GetNetworkPing() * Ext.PING_K * latencyScale
+    local dir, ft = solve(o, t.hrp.Position, high)
+    for _ = 1, 4 do
+        if not dir then return end
+        dir, ft = solve(o, predictPos(t, vel, ft + lat), high)
+    end
+    return dir, ft
+end
+
+local function hook(char)
+    track(char.DescendantAdded:Connect(function(p)
+        if p:IsA("BasePart") then
+            if p.Name == Ext.ROCK_NAME then
+                Ext.held = p
+            elseif p.Name:lower():find("rock") or p.Name:lower():find("boulder") then
+                Ext.held = p
+                print("[ArkHub] held rock candidate:", p:GetFullName())
+            end
+        end
+    end))
+end
+if LocalPlayer.Character then hook(LocalPlayer.Character) end
+track(LocalPlayer.CharacterAdded:Connect(hook))
+
+local function holding()
+    local c = LocalPlayer.Character
+    return c and Ext.held and Ext.held:IsDescendantOf(c)
+end
+
+function Ext.rockOrigin(hrp)
+    if holding() then return Ext.held.Position end
+    local c = LocalPlayer.Character
+    if c then
+        for _, n in ipairs({"RightHand", "Right Arm", "RightLowerArm"}) do
+            local limb = c:FindFirstChild(n, true)
+            if limb and limb:IsA("BasePart") then
+                return limb.Position
+            end
+        end
+    end
+    return launchOrigin(hrp)
+end
+
+local function pickHigh(_o, _t)
+    return false -- low ground curve only, no sky lob
+end
+
 -- ---------------- trajectory line update loop ----------------
 local lastTrajAt = 0
 track(RunService.Heartbeat:Connect(function()
@@ -1139,23 +1235,11 @@ track(RunService.Heartbeat:Connect(function()
         return
     end
 
-    local origin = launchOrigin(hrp)
-    local shot = computeShot(t, origin)
-    local v, g = effSpeed(), gravity()
-
-    local tEnd
-    if shot.ft then
-        tEnd = shot.ft
-    else
-        local h = shot.aim.Y - origin.Y
-        local vy = v * shot.dir.Y
-        local disc = vy * vy - 2 * g * h
-        tEnd = (disc >= 0) and (vy + math.sqrt(disc)) / g or (vy / g)
-    end
-    tEnd = math.clamp(tEnd, 0.2, 10)
-
-    drawTraj(origin, shot.dir, v, g, tEnd,
-        shot.exact and THEME.GREEN or THEME.RED, shot.aim, directAim)
+    local o = Ext.rockOrigin(hrp)
+    local dir, ft = aimAt(o, t, pickHigh(o, t))
+    if not dir then return hideTraj() end
+    local hit = o + dir*(Ext.SPEED*ft) - Vector3.new(0, 0.5*Ext.G*ft*ft, 0)
+    drawTraj(o, dir, Ext.SPEED, Ext.G, ft, THEME.GREEN, hit, false)
 end))
 
 -- ---------------- actions ----------------
@@ -1174,6 +1258,63 @@ local function refreshTarget(cached, origin)
         player = cached.player, char = char, hum = hum, hrp = hrp,
         dist = dist, reach = reach, reachable = reachable,
     }
+end
+
+-- ---------------- held-rock fire + measure ----------------
+local function shoot(t)
+    if not t or not t.hrp then return end
+    if not holding() then
+        if Ext.crushedEnabled then
+            Ext.sendCrushed()
+        else
+            sendGrab()
+        end
+        local t0 = os.clock()
+        repeat task.wait() until holding() or os.clock() - t0 > 0.4
+        task.wait(0.12)
+    end
+    local c = LocalPlayer.Character
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local o = Ext.rockOrigin(hrp)
+    local dir = aimAt(o, t, pickHigh(o, t))
+    if not dir then note("Ark Hub", "Out of reach") return end
+    sendRelease(dir); Ext.held = nil; flash(iconFire)
+end
+
+local function fire(t)
+    if Ext.busy or os.clock() - lastFire < ACTION_CD then return end
+    Ext.busy = true
+    local ok, err = pcall(shoot, t)
+    Ext.busy = false
+    if not ok then warn(err) end
+end
+
+measure = function(rock, sent)
+    if not sent then return end
+    local sentFlat = math.sqrt(sent.X^2 + sent.Z^2)
+    if sentFlat < 1e-4 then return end
+    local s, t0 = {}, os.clock()
+    while rock.Parent and os.clock() - t0 < 0.45 do
+        s[#s+1] = {t = os.clock(), p = rock.Position}
+        RunService.Heartbeat:Wait()
+    end
+    if #s < 6 then return end
+    local a, b, c = s[1], s[math.ceil(#s/2)], s[#s]
+    local dtAC, dtAB, dtBC = c.t - a.t, b.t - a.t, c.t - b.t
+    if dtAC < 1e-4 or dtAB < 1e-4 or dtBC < 1e-4 then return end
+    local d = c.p - a.p
+    local speed = math.sqrt(d.X^2 + d.Z^2) / dtAC / sentFlat
+    local g = 2*((b.p.Y - a.p.Y)/dtAB - (c.p.Y - b.p.Y)/dtBC) / dtAC
+    print("rock speed, g:", speed, g)
+    if speed > 20 and speed < 3000 and g > 20 and g < 800 then Ext.SPEED, Ext.G = speed, g end
+end
+
+local function fireTarget()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local t = (hrp and refreshTarget(currentTarget, hrp.Position)) or pickTarget()
+    if t then task.spawn(fire, t) else note("Ark Hub", "No enemy in scan range") end
 end
 
 local function fireNearest()
@@ -1271,6 +1412,11 @@ end
 local function doGrab()
     if os.clock() - lastGrab < ACTION_CD then return end
     if sendGrab() then flash(iconGrab) end
+end
+
+function Ext.doCrushed()
+    if os.clock() - Ext.lastCrushed < ACTION_CD then return end
+    if Ext.sendCrushed() then flash(Ext.iconCrushed, THEME.ACCENT) end
 end
 
 local function doHeal()
@@ -1427,7 +1573,7 @@ track(UserInputService.InputBegan:Connect(function(inp, gpe)
         return
     end
     if k == keys.grab and grabEnabled then doGrab()
-    elseif k == keys.fire and fireEnabled then task.spawn(fireNearest)
+    elseif k == keys.fire and fireEnabled then fireTarget()
     elseif k == keys.heal and healEnabled then doHeal()
     elseif k == keys.harden and hardenEnabled then doHarden()
     elseif k == keys.kick and kickEnabled then doKick()
@@ -1438,328 +1584,387 @@ track(UserInputService.InputBegan:Connect(function(inp, gpe)
     end
 end))
 
-local function applyGrab(s) grabEnabled = s; iconGrab.Visible = s end
+local function applyGrab(s) grabEnabled = s; iconGrab.Visible = s; if Ext.saveIcon then Ext.saveIcon(iconGrab) end end
 local function applyFire(s)
     fireEnabled = s
     iconFire.Visible = s
     if not s then clearEsp(); hideTraj() end
+    if Ext.saveIcon then Ext.saveIcon(iconFire) end
 end
-local function applyHeal(s) healEnabled = s; iconHeal.Visible = s end
-local function applyHarden(s) hardenEnabled = s; iconHarden.Visible = s end
-local function applyKick(s) kickEnabled = s; iconKick.Visible = s end
+local function applyHeal(s) healEnabled = s; iconHeal.Visible = s; if Ext.saveIcon then Ext.saveIcon(iconHeal) end end
+local function applyHarden(s) hardenEnabled = s; iconHarden.Visible = s; if Ext.saveIcon then Ext.saveIcon(iconHarden) end end
+local function applyKick(s) kickEnabled = s; iconKick.Visible = s; if Ext.saveIcon then Ext.saveIcon(iconKick) end end
 local function applyCombo(s)
     comboEnabled = s
     iconCombo.Visible = s
     if not s then comboStep = 1; updateComboIcon() end
+    if Ext.saveIcon then Ext.saveIcon(iconCombo) end
 end
 local function applyDodge(s)
     dodgeEnabled = s
     iconDodge.Visible = s
     if s then startDodgeLoop() else dodgeLoopToken += 1 end
+    if Ext.saveIcon then Ext.saveIcon(iconDodge) end
 end
-local function applyCartGun(s) cartGunEnabled = s; iconCartGun.Visible = s end
+local function applyCartGun(s) cartGunEnabled = s; iconCartGun.Visible = s; if Ext.saveIcon then Ext.saveIcon(iconCartGun) end end
+function Ext.applyCrushed(s) Ext.crushedEnabled = s; Ext.iconCrushed.Visible = s; if Ext.saveIcon then Ext.saveIcon(Ext.iconCrushed) end end
 local function applyTraj(s)
     trajLine = s
     if not s then hideTraj() end
 end
 
 -- ---------------- Misc tab state & auto-save config ----------------
-local TITAN_LIST = {
-    "AttackTitan",
-    "FemaleTitan",
-    "ArmoredTitan",
-    "CollossalTitan",
-    "WarhammerTitan",
-    "CartTitan",
-    "BeastTitan",
-    "JawTitan",
-}
+-- Encapsulated in a single table inside do..end to stay well under Luau's 200-local limit.
+local Misc = {}
+do
+    local HttpService = getService("HttpService")
 
-local SETTINGS_NUM_STATS = {
-    "FirstSkillCD",
-    "HeavyPunchCD",
-    "HeavyPunchDamage",
-    "PunchCD",
-    "PunchDamage",
-    "SecondSkillCD",
-    "Speed",
-}
+    Misc.TITAN_LIST = {
+        "AttackTitan",
+        "FemaleTitan",
+        "ArmoredTitan",
+        "CollossalTitan",
+        "WarhammerTitan",
+        "CartTitan",
+        "BeastTitan",
+        "JawTitan",
+    }
 
-local miscConfig = {
-    nonStun = false,
-    autoApplyOnSpawn = true,
-    stats = {
-        FirstSkillCD = "",
-        HeavyPunchCD = "",
-        HeavyPunchDamage = "",
-        PunchCD = "",
-        PunchDamage = "",
-        SecondSkillCD = "",
-        Speed = "",
-    },
-    StackValue = "",
-    TitanValue = "",
-}
+    Misc.SETTINGS_NUM_STATS = {
+        "FirstSkillCD",
+        "HeavyPunchCD",
+        "HeavyPunchDamage",
+        "PunchCD",
+        "PunchDamage",
+        "SecondSkillCD",
+        "Speed",
+    }
 
-local CONFIG_DIR = "ArkHub_TTSG"
-local CONFIG_PATH = CONFIG_DIR .. "/config.json"
+    Misc.config = {
+        nonStun = false,
+        autoApplyOnSpawn = true,
+        stats = {
+            FirstSkillCD = "",
+            HeavyPunchCD = "",
+            HeavyPunchDamage = "",
+            PunchCD = "",
+            PunchDamage = "",
+            SecondSkillCD = "",
+            Speed = "",
+        },
+        StackValue = "",
+        TitanValue = "",
+        icons = {},
+    }
 
-local function hasFs()
-    return type(writefile) == "function"
-        and type(readfile) == "function"
-        and type(isfile) == "function"
-end
+    Misc.CONFIG_DIR = "ArkHub_TTSG"
+    Misc.CONFIG_PATH = Misc.CONFIG_DIR .. "/config.json"
 
-local function ensureConfigDir()
-    if type(isfolder) == "function" and type(makefolder) == "function" then
-        local ok, exists = pcall(isfolder, CONFIG_DIR)
-        if not ok or not exists then
-            pcall(makefolder, CONFIG_DIR)
-        end
+    local function hasFs()
+        return type(writefile) == "function"
+            and type(readfile) == "function"
+            and type(isfile) == "function"
     end
-end
 
-local function saveConfig(silent)
-    if not hasFs() then
-        if not silent then note("Config", "Executor does not support file saving", true) end
-        return false
-    end
-    local okEnc, json = pcall(function()
-        return HttpService:JSONEncode(miscConfig)
-    end)
-    if not okEnc or type(json) ~= "string" then
-        if not silent then note("Config", "Failed to encode config JSON", true) end
-        return false
-    end
-    ensureConfigDir()
-    local okW = pcall(writefile, CONFIG_PATH, json)
-    if okW then
-        if not silent then note("Config", "Config saved to " .. CONFIG_PATH, true) end
-        return true
-    end
-    if not silent then note("Config", "Failed to write " .. CONFIG_PATH, true) end
-    return false
-end
-
-local saveToken = 0
-local function scheduleSave()
-    saveToken += 1
-    local myToken = saveToken
-    task.delay(0.35, function()
-        if alive and saveToken == myToken then
-            saveConfig(true)
-        end
-    end)
-end
-
-local function loadConfig()
-    if not hasFs() then return false end
-    local okEx, exists = pcall(isfile, CONFIG_PATH)
-    if not okEx or not exists then return false end
-    local okR, raw = pcall(readfile, CONFIG_PATH)
-    if not okR or type(raw) ~= "string" or #raw == 0 then return false end
-    local okDec, data = pcall(function()
-        return HttpService:JSONDecode(raw)
-    end)
-    if not okDec or type(data) ~= "table" then return false end
-    if type(data.nonStun) == "boolean" then miscConfig.nonStun = data.nonStun end
-    if type(data.autoApplyOnSpawn) == "boolean" then miscConfig.autoApplyOnSpawn = data.autoApplyOnSpawn end
-    if type(data.StackValue) == "string" then miscConfig.StackValue = data.StackValue end
-    if type(data.TitanValue) == "string" then miscConfig.TitanValue = data.TitanValue end
-    if type(data.stats) == "table" then
-        for _, k in ipairs(SETTINGS_NUM_STATS) do
-            if data.stats[k] ~= nil then
-                miscConfig.stats[k] = tostring(data.stats[k])
+    local function ensureConfigDir()
+        if type(isfolder) == "function" and type(makefolder) == "function" then
+            local ok, exists = pcall(isfolder, Misc.CONFIG_DIR)
+            if not ok or not exists then
+                pcall(makefolder, Misc.CONFIG_DIR)
             end
         end
     end
-    return true
-end
 
-local configLoaded = loadConfig()
+    function Misc.saveConfig(silent)
+        if not hasFs() then
+            if not silent then note("Config", "Executor does not support file saving", true) end
+            return false
+        end
+        local okEnc, json = pcall(function()
+            return HttpService:JSONEncode(Misc.config)
+        end)
+        if not okEnc or type(json) ~= "string" then
+            if not silent then note("Config", "Failed to encode config JSON", true) end
+            return false
+        end
+        ensureConfigDir()
+        local okW = pcall(writefile, Misc.CONFIG_PATH, json)
+        if okW then
+            if not silent then note("Config", "Config saved to " .. Misc.CONFIG_PATH, true) end
+            return true
+        end
+        if not silent then note("Config", "Failed to write " .. Misc.CONFIG_PATH, true) end
+        return false
+    end
 
--- ---------------- model & stat resolver ----------------
-local function getMyModel()
-    local char = LocalPlayer.Character
-    if char and char.Parent then return char end
-    local byName = Workspace:FindFirstChild(LocalPlayer.Name)
-    if byName and byName:IsA("Model") then return byName end
-    return nil
-end
+    local saveToken = 0
+    function Misc.scheduleSave()
+        saveToken += 1
+        local myToken = saveToken
+        task.delay(0.35, function()
+            if alive and saveToken == myToken then
+                Misc.saveConfig(true)
+            end
+        end)
+    end
 
-local function findStat(model, name, inSettings)
-    if not model then return nil end
-    if inSettings then
-        local settings = model:FindFirstChild("Settings")
-        if settings then
-            local obj = settings:FindFirstChild(name)
+    function Misc.loadConfig()
+        if not hasFs() then return false end
+        local okEx, exists = pcall(isfile, Misc.CONFIG_PATH)
+        if not okEx or not exists then return false end
+        local okR, raw = pcall(readfile, Misc.CONFIG_PATH)
+        if not okR or type(raw) ~= "string" or #raw == 0 then return false end
+        local okDec, data = pcall(function()
+            return HttpService:JSONDecode(raw)
+        end)
+        if not okDec or type(data) ~= "table" then return false end
+        if type(data.nonStun) == "boolean" then Misc.config.nonStun = data.nonStun end
+        if type(data.autoApplyOnSpawn) == "boolean" then Misc.config.autoApplyOnSpawn = data.autoApplyOnSpawn end
+        if type(data.StackValue) == "string" then Misc.config.StackValue = data.StackValue end
+        if type(data.TitanValue) == "string" then Misc.config.TitanValue = data.TitanValue end
+        if type(data.stats) == "table" then
+            for _, k in ipairs(Misc.SETTINGS_NUM_STATS) do
+                if data.stats[k] ~= nil then
+                    Misc.config.stats[k] = tostring(data.stats[k])
+                end
+            end
+        end
+        if type(data.icons) == "table" then
+            Misc.config.icons = data.icons
+        end
+        return true
+    end
+
+    Misc.configLoaded = Misc.loadConfig()
+
+    Ext.saveIcon = function(ic)
+        if not ic then return end
+        local vp = viewport()
+        local ax = ic.Position.X.Scale * vp.X + ic.Position.X.Offset
+        local ay = ic.Position.Y.Scale * vp.Y + ic.Position.Y.Offset
+        Misc.config.icons[ic.Name] = {
+            x = math.floor(math.clamp(ax, 0, math.max(0, vp.X - 52)) + 0.5),
+            y = math.floor(math.clamp(ay, 0, math.max(0, vp.Y - 52)) + 0.5),
+            visible = ic.Visible == true,
+        }
+        Misc.scheduleSave()
+    end
+
+    local iconApplyMap = {
+        GrabRock = applyGrab,
+        RockFire = applyFire,
+        Heal = applyHeal,
+        Harden = applyHarden,
+        Roundhouse = applyKick,
+        Combo = applyCombo,
+        Dodge = applyDodge,
+        CartGun = applyCartGun,
+        CrushedRock = Ext.applyCrushed,
+    }
+    if Misc.configLoaded and type(Misc.config.icons) == "table" then
+        local vp = viewport()
+        for _, ic in ipairs(Ext.allIcons) do
+            local saved = Misc.config.icons[ic.Name]
+            if type(saved) == "table" then
+                if type(saved.x) == "number" and type(saved.y) == "number" then
+                    local nx = math.clamp(saved.x, 0, math.max(0, vp.X - 52))
+                    local ny = math.clamp(saved.y, 0, math.max(0, vp.Y - 52))
+                    ic.Position = UDim2.new(0, nx, 0, ny)
+                end
+                if type(saved.visible) == "boolean" and iconApplyMap[ic.Name] then
+                    local prevSave = Ext.saveIcon
+                    Ext.saveIcon = nil
+                    iconApplyMap[ic.Name](saved.visible)
+                    Ext.saveIcon = prevSave
+                end
+            end
+        end
+    end
+
+    local function getMyModel()
+        local char = LocalPlayer.Character
+        if char and char.Parent then return char end
+        local byName = Workspace:FindFirstChild(LocalPlayer.Name)
+        if byName and byName:IsA("Model") then return byName end
+        return nil
+    end
+
+    local function findStat(model, name, inSettings)
+        if not model then return nil end
+        if inSettings then
+            local settings = model:FindFirstChild("Settings")
+            if settings then
+                local obj = settings:FindFirstChild(name)
+                if obj and obj:IsA("ValueBase") then return obj end
+            end
+        else
+            local obj = model:FindFirstChild(name)
             if obj and obj:IsA("ValueBase") then return obj end
         end
-    else
-        local obj = model:FindFirstChild(name)
-        if obj and obj:IsA("ValueBase") then return obj end
+        local rec = model:FindFirstChild(name, true)
+        if rec and rec:IsA("ValueBase") then return rec end
+        return nil
     end
-    -- fallback: recursive search in player model in case hierarchy shifts
-    local rec = model:FindFirstChild(name, true)
-    if rec and rec:IsA("ValueBase") then return rec end
-    return nil
-end
 
-local function coerceValue(obj, raw)
-    if obj:IsA("NumberValue") or obj:IsA("IntValue") or obj:IsA("IntConstrainedValue") then
-        local n = tonumber(raw)
-        if not n or n ~= n or math.abs(n) == math.huge then return nil, "invalid number" end
-        if obj:IsA("IntValue") then n = math.floor(n + 0.5) end
-        return n
-    elseif obj:IsA("StringValue") then
-        return tostring(raw)
-    elseif obj:IsA("BoolValue") then
-        if type(raw) == "boolean" then return raw end
-        local s = tostring(raw):lower()
-        if s == "true" or s == "1" then return true end
-        if s == "false" or s == "0" then return false end
-        return nil, "invalid boolean"
-    end
-    return raw
-end
-
-local function setStatValue(name, rawValue, inSettings, silent)
-    local model = getMyModel()
-    if not model then
-        if not silent then note("Misc", "Player model not found in Workspace", true) end
-        return false
-    end
-    local obj = findStat(model, name, inSettings)
-    if not obj then
-        if not silent then
-            local where = inSettings and "Settings." .. name or name
-            note("Misc", where .. " not found on " .. model.Name, true)
+    local function coerceValue(obj, raw)
+        if obj:IsA("NumberValue") or obj:IsA("IntValue") or obj:IsA("IntConstrainedValue") then
+            local n = tonumber(raw)
+            if not n or n ~= n or math.abs(n) == math.huge then return nil, "invalid number" end
+            if obj:IsA("IntValue") then n = math.floor(n + 0.5) end
+            return n
+        elseif obj:IsA("StringValue") then
+            return tostring(raw)
+        elseif obj:IsA("BoolValue") then
+            if type(raw) == "boolean" then return raw end
+            local s = tostring(raw):lower()
+            if s == "true" or s == "1" then return true end
+            if s == "false" or s == "0" then return false end
+            return nil, "invalid boolean"
         end
-        return false
+        return raw
     end
-    local val, err = coerceValue(obj, rawValue)
-    if err then
-        if not silent then note("Misc", name .. ": " .. err, true) end
-        return false
-    end
-    local okSet, setErr = pcall(function() obj.Value = val end)
-    if not okSet then
-        if not silent then note("Misc", "Failed to set " .. name .. ": " .. tostring(setErr), true) end
-        return false
-    end
-    if not silent then
-        note("Misc", name .. " -> " .. tostring(val), true)
-    end
-    return true
-end
 
-local function applyAllMiscStats(silent)
-    local model = getMyModel()
-    if not model then return end
-    local applied = 0
-    for _, statName in ipairs(SETTINGS_NUM_STATS) do
-        local v = miscConfig.stats[statName]
-        if v and v ~= "" and tonumber(v) ~= nil then
-            if setStatValue(statName, v, true, true) then
+    function Misc.setStatValue(name, rawValue, inSettings, silent)
+        local model = getMyModel()
+        if not model then
+            if not silent then note("Misc", "Player model not found in Workspace", true) end
+            return false
+        end
+        local obj = findStat(model, name, inSettings)
+        if not obj then
+            if not silent then
+                local where = inSettings and ("Settings." .. name) or name
+                note("Misc", where .. " not found on " .. model.Name, true)
+            end
+            return false
+        end
+        local val, err = coerceValue(obj, rawValue)
+        if err then
+            if not silent then note("Misc", name .. ": " .. err, true) end
+            return false
+        end
+        local okSet, setErr = pcall(function() obj.Value = val end)
+        if not okSet then
+            if not silent then note("Misc", "Failed to set " .. name .. ": " .. tostring(setErr), true) end
+            return false
+        end
+        if not silent then
+            note("Misc", name .. " -> " .. tostring(val), true)
+        end
+        return true
+    end
+
+    function Misc.applyAllStats(silent)
+        local model = getMyModel()
+        if not model then return end
+        local applied = 0
+        for _, statName in ipairs(Misc.SETTINGS_NUM_STATS) do
+            local v = Misc.config.stats[statName]
+            if v and v ~= "" and tonumber(v) ~= nil then
+                if Misc.setStatValue(statName, v, true, true) then
+                    applied += 1
+                end
+            end
+        end
+        if Misc.config.StackValue ~= "" then
+            if Misc.setStatValue("StackValue", Misc.config.StackValue, false, true) then
                 applied += 1
             end
         end
-    end
-    if miscConfig.StackValue ~= "" then
-        if setStatValue("StackValue", miscConfig.StackValue, false, true) then
-            applied += 1
-        end
-    end
-    if miscConfig.TitanValue ~= "" then
-        if setStatValue("TitanValue", miscConfig.TitanValue, false, true) then
-            applied += 1
-        end
-    end
-    if not silent and applied > 0 then
-        note("Misc", string.format("Applied %d saved stats to %s", applied, model.Name), true)
-    end
-end
-
-local function onNumStatChanged(statName, rawText, silent)
-    local trimmed = tostring(rawText or ""):match("^%s*(.-)%s*$") or ""
-    if trimmed == "" then
-        miscConfig.stats[statName] = ""
-        scheduleSave()
-        return
-    end
-    local n = tonumber(trimmed)
-    if not n or n ~= n or math.abs(n) == math.huge then
-        if not silent then note("Misc", statName .. ": enter a valid number", true) end
-        return
-    end
-    miscConfig.stats[statName] = trimmed
-    setStatValue(statName, n, true, silent)
-    scheduleSave()
-end
-
-local function onTitanDropdownChanged(statName, val, silent)
-    local chosen = type(val) == "table" and tostring(val[1] or "") or tostring(val or "")
-    if chosen == "" then return end
-    miscConfig[statName] = chosen
-    setStatValue(statName, chosen, false, silent)
-    scheduleSave()
-end
-
--- ---------------- Non Stun loop (CombatValue = "Idle") ----------------
-local nonStunToken = 0
-local function startNonStunLoop()
-    nonStunToken += 1
-    local myToken = nonStunToken
-    task.spawn(function()
-        while alive and miscConfig.nonStun and nonStunToken == myToken do
-            local model = getMyModel()
-            if model then
-                local cv = findStat(model, "CombatValue", true)
-                if cv and cv.Value ~= "Idle" then
-                    pcall(function() cv.Value = "Idle" end)
-                end
+        if Misc.config.TitanValue ~= "" then
+            if Misc.setStatValue("TitanValue", Misc.config.TitanValue, false, true) then
+                applied += 1
             end
-            RunService.Heartbeat:Wait()
         end
-    end)
-end
-
-local function applyNonStun(s, silent)
-    miscConfig.nonStun = s == true
-    if miscConfig.nonStun then
-        startNonStunLoop()
-    else
-        nonStunToken += 1
+        if not silent and applied > 0 then
+            note("Misc", string.format("Applied %d saved stats to %s", applied, model.Name), true)
+        end
     end
-    scheduleSave()
-    if not silent then
-        note("Misc", "Non Stun: " .. (miscConfig.nonStun and "ON (CombatValue -> Idle)" or "OFF"), true)
-    end
-end
 
-local function resetMiscConfig()
-    miscConfig.nonStun = false
-    miscConfig.autoApplyOnSpawn = true
-    nonStunToken += 1
-    for _, k in ipairs(SETTINGS_NUM_STATS) do
-        miscConfig.stats[k] = ""
+    function Misc.onNumStatChanged(statName, rawText, silent)
+        local trimmed = tostring(rawText or ""):match("^%s*(.-)%s*$") or ""
+        if trimmed == "" then
+            Misc.config.stats[statName] = ""
+            Misc.scheduleSave()
+            return
+        end
+        local n = tonumber(trimmed)
+        if not n or n ~= n or math.abs(n) == math.huge then
+            if not silent then note("Misc", statName .. ": enter a valid number", true) end
+            return
+        end
+        Misc.config.stats[statName] = trimmed
+        Misc.setStatValue(statName, n, true, silent)
+        Misc.scheduleSave()
     end
-    miscConfig.StackValue = ""
-    miscConfig.TitanValue = ""
-    if T and T.nonStun then pcall(function() T.nonStun:Set(false) end) end
-    if T and T.autoApply then pcall(function() T.autoApply:Set(true) end) end
-    saveConfig(true)
-    note("Config", "Misc config reset", true)
-end
 
--- re-apply saved stats on respawn
-track(LocalPlayer.CharacterAdded:Connect(function()
-    if not alive or not miscConfig.autoApplyOnSpawn then return end
-    task.wait(1.0)
-    if not alive then return end
-    applyAllMiscStats(true)
-    if miscConfig.nonStun then startNonStunLoop() end
-end))
+    function Misc.onTitanDropdownChanged(statName, val, silent)
+        local chosen = type(val) == "table" and tostring(val[1] or "") or tostring(val or "")
+        if chosen == "" then return end
+        Misc.config[statName] = chosen
+        Misc.setStatValue(statName, chosen, false, silent)
+        Misc.scheduleSave()
+    end
+
+    Misc.nonStunToken = 0
+    function Misc.startNonStunLoop()
+        Misc.nonStunToken += 1
+        local myToken = Misc.nonStunToken
+        task.spawn(function()
+            while alive and Misc.config.nonStun and Misc.nonStunToken == myToken do
+                local model = getMyModel()
+                if model then
+                    local cv = findStat(model, "CombatValue", true)
+                    if cv and cv.Value ~= "Idle" then
+                        pcall(function() cv.Value = "Idle" end)
+                    end
+                end
+                RunService.Heartbeat:Wait()
+            end
+        end)
+    end
+
+    function Misc.applyNonStun(s, silent)
+        Misc.config.nonStun = s == true
+        if Misc.config.nonStun then
+            Misc.startNonStunLoop()
+        else
+            Misc.nonStunToken += 1
+        end
+        Misc.scheduleSave()
+        if not silent then
+            note("Misc", "Non Stun: " .. (Misc.config.nonStun and "ON (CombatValue -> Idle)" or "OFF"), true)
+        end
+    end
+
+    function Misc.resetConfig()
+        Misc.config.nonStun = false
+        Misc.config.autoApplyOnSpawn = true
+        Misc.nonStunToken += 1
+        for _, k in ipairs(Misc.SETTINGS_NUM_STATS) do
+            Misc.config.stats[k] = ""
+        end
+        Misc.config.StackValue = ""
+        Misc.config.TitanValue = ""
+        if T and T.nonStun then pcall(function() T.nonStun:Set(false) end) end
+        if T and T.autoApply then pcall(function() T.autoApply:Set(true) end) end
+        Misc.saveConfig(true)
+        note("Config", "Misc config reset", true)
+    end
+
+    function Misc.stop()
+        Misc.config.nonStun = false
+        Misc.nonStunToken += 1
+    end
+
+    track(LocalPlayer.CharacterAdded:Connect(function()
+        if not alive or not Misc.config.autoApplyOnSpawn then return end
+        task.wait(1.0)
+        if not alive then return end
+        Misc.applyAllStats(true)
+        if Misc.config.nonStun then Misc.startNonStunLoop() end
+    end))
+end
 
 -- ---------------- Vantix backend ----------------
 local function BuildVantix(VantixUI)
@@ -1778,13 +1983,16 @@ local function BuildVantix(VantixUI)
     local tg = {}
     tg.grab = tab:AddToggle({ Title = "Grab Rock",
         Subtitle = "Icon + key fires RockThrow", Icon = "hand",
-        Default = false, Callback = applyGrab })
+        Default = grabEnabled, Callback = applyGrab })
+    tg.crushedRock = tab:AddToggle({ Title = "CrushedRock",
+        Subtitle = "Icon fires CrushedRockThrow (uses Fire button)", Icon = "zap",
+        Default = Ext.crushedEnabled, Callback = Ext.applyCrushed })
     tg.fire = tab:AddToggle({ Title = "Rock Fire Nearest",
         Subtitle = "Auto-calibrated lob · Highlight + HP ESP", Icon = "crosshair",
-        Default = false, Callback = applyFire })
+        Default = fireEnabled, Callback = applyFire })
     tg.heal = tab:AddToggle({ Title = "Heal",
         Subtitle = "Icon + key fires Heal", Icon = "heart-pulse",
-        Default = false, Callback = applyHeal })
+        Default = healEnabled, Callback = applyHeal })
     tg.traj = tab:AddToggle({ Title = "Trajectory Line",
         Subtitle = "Predicted arc + impact marker (needs Rock Fire on)", Icon = "trending-up",
         Default = false, Callback = applyTraj })
@@ -1809,7 +2017,7 @@ local function BuildVantix(VantixUI)
         Default = true, Callback = function(s) aimGround = s end })
     tg.autoCal = tab:AddToggle({ Title = "Auto-calibrate from rock",
         Subtitle = "Measures real launch speed + gravity (arc mode)", Icon = "activity",
-        Default = false, Callback = function(s) autoCalibrate = s end })
+        Default = true, Callback = function(s) autoCalibrate = s end })
     tg.preferReach = tab:AddToggle({ Title = "Prefer reachable target",
         Subtitle = "Skip enemies beyond max range (arc mode)", Icon = "target",
         Default = false, Callback = function(s) preferReach = s end })
@@ -1836,7 +2044,7 @@ local function BuildVantix(VantixUI)
 
     speedSlider = tab:AddSlider({ Title = "Launch Speed (lead/arc)", Icon = "gauge",
         Min = 50, Max = 1500, Default = 600,
-        Callback = function(v) launchSpeed = v end })
+        Callback = function(v) launchSpeed = v; Ext.SPEED = v end })
     tab:AddSlider({ Title = "Latency Comp (%)", Icon = "activity",
         Min = 0, Max = 200, Default = 100,
         Callback = function(v) latencyScale = v / 100 end })
@@ -1857,10 +2065,10 @@ local function BuildVantix(VantixUI)
     ft:AddLabel("Female Titan — AnnieL", "info")
     tg.harden = ft:AddToggle({ Title = "Harden",
         Subtitle = "Icon + key fires Hardening", Icon = "shield",
-        Default = false, Callback = applyHarden })
+        Default = hardenEnabled, Callback = applyHarden })
     tg.kick = ft:AddToggle({ Title = "Roundhouse",
         Subtitle = "Icon + key fires RHKick", Icon = "zap",
-        Default = false, Callback = applyKick })
+        Default = kickEnabled, Callback = applyKick })
     tg.combo = ft:AddToggle({ Title = "Combo (Left > Right Punch)",
         Subtitle = "Click: anim, then remote on anim end; click again for the other hand",
         Icon = "swords", Default = false, Callback = applyCombo })
@@ -1885,136 +2093,129 @@ local function BuildVantix(VantixUI)
     ct:AddLabel("Cart Titan — PieckF", "info")
     tg.cartGun = ct:AddToggle({ Title = "CartGun",
         Subtitle = string.format("Icon + key fires CartGun x%d burst", CART_BURST_COUNT),
-        Icon = "zap", Default = false, Callback = applyCartGun })
+        Icon = "zap", Default = cartGunEnabled, Callback = applyCartGun })
     ct:AddSeparator()
     ct:AddLabel("Keybinds", "keyboard")
     kh.cartGun = ct:AddKeybind({ Title = "CartGun key", Default = keys.cartGun })
 
     -- Misc tab (player model stats + auto-save config)
-    local okM, tm = pcall(function() return Window:AddTab("Misc", "sliders") end)
-    local mt = (okM and tm) or tab
-    mt:AddLabel("Player Model Stats & Settings", "info")
+    do
+        local okM, tm = pcall(function() return Window:AddTab("Misc", "sliders") end)
+        local mt = (okM and tm) or tab
+        pcall(function() mt:AddLabel("Player Model Stats & Settings", "info") end)
 
-    local function vantixTextbox(container, title, subtitle, default, cb)
-        local ok, h = pcall(function()
-            if type(container.AddTextbox) == "function" then
-                return container:AddTextbox({
-                    Title = title,
-                    Subtitle = subtitle,
-                    Placeholder = "Enter number...",
-                    Default = tostring(default or ""),
-                    ClearTextOnFocus = false,
-                    Callback = cb,
-                })
+        local function vantixTextbox(container, title, subtitle, default, cb)
+            local methods = { "AddTextbox", "AddTextBox", "AddInput" }
+            for _, m in ipairs(methods) do
+                if type(container[m]) == "function" then
+                    local ok, h = pcall(function()
+                        return container[m](container, {
+                            Title = title,
+                            Subtitle = subtitle,
+                            Placeholder = "Enter number...",
+                            Default = tostring(default or ""),
+                            Value = tostring(default or ""),
+                            ClearTextOnFocus = false,
+                            Callback = cb,
+                        })
+                    end)
+                    if ok and h then return h end
+                end
             end
-        end)
-        if ok and h then return h end
-        local ok2, h2 = pcall(function()
-            if type(container.AddInput) == "function" then
-                return container:AddInput({
-                    Title = title,
-                    Subtitle = subtitle,
-                    Placeholder = "Enter number...",
-                    Default = tostring(default or ""),
-                    Value = tostring(default or ""),
-                    Callback = cb,
-                })
-            end
-        end)
-        if ok2 and h2 then return h2 end
-        return nil
-    end
+            return nil
+        end
 
-    local function vantixDropdown(container, title, subtitle, options, default, cb)
-        local ok, h = pcall(function()
+        local function vantixDropdown(container, title, subtitle, options, default, cb)
             if type(container.AddDropdown) == "function" then
-                return container:AddDropdown({
-                    Title = title,
-                    Subtitle = subtitle,
-                    Options = options,
-                    List = options,
-                    Values = options,
-                    Default = (default and default ~= "") and default or options[1],
-                    Multi = false,
-                    Callback = cb,
-                })
+                local ok, h = pcall(function()
+                    return container:AddDropdown({
+                        Title = title,
+                        Subtitle = subtitle,
+                        Options = options,
+                        List = options,
+                        Values = options,
+                        Default = (default and default ~= "") and default or options[1],
+                        Multi = false,
+                        Callback = cb,
+                    })
+                end)
+                if ok and h then return h end
             end
+            return nil
+        end
+
+        tg.nonStun = mt:AddToggle({
+            Title = "Non Stun",
+            Subtitle = "Loop Settings.CombatValue = Idle",
+            Icon = "shield",
+            Default = Misc.config.nonStun,
+            Callback = function(s) Misc.applyNonStun(s) end,
+        })
+
+        pcall(function() mt:AddSeparator() end)
+        pcall(function() mt:AddLabel("Settings Folder Values", "settings") end)
+
+        for _, def in ipairs({
+            { "FirstSkillCD",     "First Skill CD",     "Sets Settings.FirstSkillCD" },
+            { "HeavyPunchCD",     "Heavy Punch CD",     "Sets Settings.HeavyPunchCD" },
+            { "HeavyPunchDamage", "Heavy Punch Damage", "Sets Settings.HeavyPunchDamage" },
+            { "PunchCD",          "Punch CD",           "Sets Settings.PunchCD" },
+            { "PunchDamage",      "Punch Damage",       "Sets Settings.PunchDamage" },
+            { "SecondSkillCD",    "Second Skill CD",    "Sets Settings.SecondSkillCD" },
+            { "Speed",            "Speed",              "Sets Settings.Speed" },
+        }) do
+            local statName = def[1]
+            vantixTextbox(mt, def[2], def[3], Misc.config.stats[statName], function(text)
+                Misc.onNumStatChanged(statName, text)
+            end)
+        end
+
+        pcall(function() mt:AddSeparator() end)
+        pcall(function() mt:AddLabel("Titan & Stack Values", "users") end)
+
+        vantixDropdown(mt, "StackValue", "Sets model.StackValue", Misc.TITAN_LIST, Misc.config.StackValue, function(val)
+            Misc.onTitanDropdownChanged("StackValue", val)
         end)
-        if ok and h then return h end
-        return nil
-    end
-
-    tg.nonStun = mt:AddToggle({
-        Title = "Non Stun",
-        Subtitle = "Loop Settings.CombatValue = Idle",
-        Icon = "shield",
-        Default = miscConfig.nonStun,
-        Callback = function(s) applyNonStun(s) end,
-    })
-
-    mt:AddSeparator()
-    mt:AddLabel("Settings Folder Values", "settings")
-
-    for _, def in ipairs({
-        { "FirstSkillCD",     "First Skill CD",     "Sets Settings.FirstSkillCD" },
-        { "HeavyPunchCD",     "Heavy Punch CD",     "Sets Settings.HeavyPunchCD" },
-        { "HeavyPunchDamage", "Heavy Punch Damage", "Sets Settings.HeavyPunchDamage" },
-        { "PunchCD",          "Punch CD",           "Sets Settings.PunchCD" },
-        { "PunchDamage",      "Punch Damage",       "Sets Settings.PunchDamage" },
-        { "SecondSkillCD",    "Second Skill CD",    "Sets Settings.SecondSkillCD" },
-        { "Speed",            "Speed",              "Sets Settings.Speed" },
-    }) do
-        local statName = def[1]
-        vantixTextbox(mt, def[2], def[3], miscConfig.stats[statName], function(text)
-            onNumStatChanged(statName, text)
+        vantixDropdown(mt, "TitanValue", "Sets model.TitanValue", Misc.TITAN_LIST, Misc.config.TitanValue, function(val)
+            Misc.onTitanDropdownChanged("TitanValue", val)
         end)
+
+        pcall(function() mt:AddSeparator() end)
+        pcall(function() mt:AddLabel("Config (Auto-Save)", "save") end)
+
+        tg.autoApply = mt:AddToggle({
+            Title = "Auto Apply on Respawn",
+            Subtitle = "Re-applies saved stats when your character spawns",
+            Icon = "refresh-cw",
+            Default = Misc.config.autoApplyOnSpawn,
+            Callback = function(s)
+                Misc.config.autoApplyOnSpawn = s == true
+                Misc.scheduleSave()
+                note("Config", "Auto Apply on Respawn: " .. (Misc.config.autoApplyOnSpawn and "ON" or "OFF"), true)
+            end,
+        })
+        mt:AddButton({
+            Title = "Apply All Stats Now",
+            Subtitle = "Writes all saved Misc values to your model",
+            Icon = "check",
+            ButtonText = "Apply",
+            Callback = function() Misc.applyAllStats(false) end,
+        })
+        mt:AddButton({
+            Title = "Save Config Now",
+            Subtitle = Misc.CONFIG_PATH,
+            Icon = "save",
+            ButtonText = "Save",
+            Callback = function() Misc.saveConfig(false) end,
+        })
+        mt:AddButton({
+            Title = "Reset Misc Config",
+            Subtitle = "Clears saved Misc values",
+            Icon = "trash-2",
+            ButtonText = "Reset",
+            Callback = Misc.resetConfig,
+        })
     end
-
-    mt:AddSeparator()
-    mt:AddLabel("Titan & Stack Values", "users")
-
-    vantixDropdown(mt, "StackValue", "Sets model.StackValue", TITAN_LIST, miscConfig.StackValue, function(val)
-        onTitanDropdownChanged("StackValue", val)
-    end)
-    vantixDropdown(mt, "TitanValue", "Sets model.TitanValue", TITAN_LIST, miscConfig.TitanValue, function(val)
-        onTitanDropdownChanged("TitanValue", val)
-    end)
-
-    mt:AddSeparator()
-    mt:AddLabel("Config (Auto-Save)", "save")
-
-    tg.autoApply = mt:AddToggle({
-        Title = "Auto Apply on Respawn",
-        Subtitle = "Re-applies saved stats when your character spawns",
-        Icon = "refresh-cw",
-        Default = miscConfig.autoApplyOnSpawn,
-        Callback = function(s)
-            miscConfig.autoApplyOnSpawn = s == true
-            scheduleSave()
-            note("Config", "Auto Apply on Respawn: " .. (miscConfig.autoApplyOnSpawn and "ON" or "OFF"), true)
-        end,
-    })
-    mt:AddButton({
-        Title = "Apply All Stats Now",
-        Subtitle = "Writes all saved Misc values to your model",
-        Icon = "check",
-        ButtonText = "Apply",
-        Callback = function() applyAllMiscStats(false) end,
-    })
-    mt:AddButton({
-        Title = "Save Config Now",
-        Subtitle = CONFIG_PATH,
-        Icon = "save",
-        ButtonText = "Save",
-        Callback = function() saveConfig(false) end,
-    })
-    mt:AddButton({
-        Title = "Reset Misc Config",
-        Subtitle = "Clears saved Misc values",
-        Icon = "trash-2",
-        ButtonText = "Reset",
-        Callback = resetMiscConfig,
-    })
 
     local setters = {}
     local panel
@@ -2285,9 +2486,10 @@ local function BuildFallback()
 
     labelRow("Beast Titan — ZekeY")
     local tg = {}
-    tg.grab = toggleRow("Grab Rock:", false, applyGrab)
-    tg.fire = toggleRow("Rock Fire Nearest:", false, applyFire)
-    tg.heal = toggleRow("Heal:", false, applyHeal)
+    tg.grab = toggleRow("Grab Rock:", grabEnabled, applyGrab)
+    tg.crushedRock = toggleRow("CrushedRock:", Ext.crushedEnabled, Ext.applyCrushed)
+    tg.fire = toggleRow("Rock Fire Nearest:", fireEnabled, applyFire)
+    tg.heal = toggleRow("Heal:", healEnabled, applyHeal)
     tg.traj = toggleRow("Trajectory Line:", false, applyTraj)
     tg.lock = toggleRow("Lock Icon Positions:", false, setLock)
     labelRow("Keybinds")
@@ -2298,8 +2500,8 @@ local function BuildFallback()
         lock = keyRow("Lock key:", "lock"),
     }
     labelRow("Female Titan — AnnieL")
-    tg.harden = toggleRow("Harden:", false, applyHarden)
-    tg.kick = toggleRow("Roundhouse:", false, applyKick)
+    tg.harden = toggleRow("Harden:", hardenEnabled, applyHarden)
+    tg.kick = toggleRow("Roundhouse:", kickEnabled, applyKick)
     tg.combo = toggleRow("Combo (L > R punch):", false, applyCombo)
     kh.harden = keyRow("Harden key:", "harden")
     kh.kick = keyRow("Roundhouse key:", "kick")
@@ -2308,12 +2510,12 @@ local function BuildFallback()
     tg.dodge = toggleRow(string.format("Spam Dodge (every %.1fs):", DODGE_INTERVAL), false, applyDodge)
     kh.dodge = keyRow("Spam Dodge key:", "dodge")
     labelRow("Cart Titan — PieckF")
-    tg.cartGun = toggleRow(string.format("CartGun (x%d burst):", CART_BURST_COUNT), false, applyCartGun)
+    tg.cartGun = toggleRow(string.format("CartGun (x%d burst):", CART_BURST_COUNT), cartGunEnabled, applyCartGun)
     kh.cartGun = keyRow("CartGun key:", "cartGun")
     labelRow("Ballistics")
     tg.directAim = toggleRow("Direct Aim (No Sky Lob):", true, function(s) directAim = s end)
     tg.aimGround = toggleRow("Aim At Ground:", true, function(s) aimGround = s end)
-    tg.autoCal = toggleRow("Auto-calibrate from rock:", false, function(s) autoCalibrate = s end)
+    tg.autoCal = toggleRow("Auto-calibrate from rock:", true, function(s) autoCalibrate = s end)
     tg.preferReach = toggleRow("Prefer reachable target:", false, function(s) preferReach = s end)
     tg.forceShot = toggleRow("Force max-range shot:", true, function(s) forceShot = s end)
     tg.autoGrab = toggleRow("Auto Grab before Fire:", true, function(s) autoGrab = s end)
@@ -2323,98 +2525,100 @@ local function BuildFallback()
     tg.highArc = toggleRow("High Arc (if Smart Arc off):", false, function(s) highArc = s end)
     tg.lead = toggleRow("Lead moving targets:", true, function(s) leadTarget = s end)
     tg.team = toggleRow("Team filter:", true, function(s) teamFilter = s end)
-    speedSlider = inputRow("Launch Speed:", 600, 50, 1500, function(v) launchSpeed = v end)
+    speedSlider = inputRow("Launch Speed:", 600, 50, 1500, function(v) launchSpeed = v; Ext.SPEED = v end)
     inputRow("Latency Comp (%):", 100, 0, 200, function(v) latencyScale = v / 100 end)
     inputRow("Target Scan Range:", 1000, 50, 2000, function(v) maxRange = v end)
     inputRow("Near Direct Range:", 250, 20, 400, function(v) nearRange = v end)
     buttonRow("Test Shot (calibrate):", "Fire", testShot)
     buttonRow("Reset Calibration:", "Reset", resetCalibration)
 
-    local function textRow(text, default, cb)
-        local r = rowBase(text)
-        local box = Instance.new("TextBox")
-        box.Size = UDim2.new(0.33, -6, 0.72, 0)
-        box.Position = UDim2.new(0.66, 0, 0.14, 0)
-        box.BackgroundColor3 = THEME.BTN
-        box.Text = tostring(default or "")
-        box.PlaceholderText = "number"
-        box.TextColor3 = THEME.TEXT
-        box.Font = Enum.Font.Code
-        box.TextSize = 10
-        box.ClearTextOnFocus = false
-        box.Parent = r
-        Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
-        box.FocusLost:Connect(function()
-            cb(box.Text)
-        end)
-        return {
-            Set = function(_, v) box.Text = tostring(v or "") end,
-            Get = function() return box.Text end,
-        }
-    end
-    local function dropdownRow(text, options, default, cb)
-        local r = rowBase(text)
-        local idx = 1
-        for i, opt in ipairs(options) do
-            if opt == default then idx = i; break end
+    do
+        local function textRow(text, default, cb)
+            local r = rowBase(text)
+            local box = Instance.new("TextBox")
+            box.Size = UDim2.new(0.33, -6, 0.72, 0)
+            box.Position = UDim2.new(0.66, 0, 0.14, 0)
+            box.BackgroundColor3 = THEME.BTN
+            box.Text = tostring(default or "")
+            box.PlaceholderText = "number"
+            box.TextColor3 = THEME.TEXT
+            box.Font = Enum.Font.Code
+            box.TextSize = 10
+            box.ClearTextOnFocus = false
+            box.Parent = r
+            Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+            box.FocusLost:Connect(function()
+                cb(box.Text)
+            end)
+            return {
+                Set = function(_, v) box.Text = tostring(v or "") end,
+                Get = function() return box.Text end,
+            }
         end
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.new(0.33, -6, 0.72, 0)
-        b.Position = UDim2.new(0.66, 0, 0.14, 0)
-        b.BackgroundColor3 = THEME.BTN
-        b.Text = (default and default ~= "") and default or "Select..."
-        b.TextColor3 = THEME.ACCENT
-        b.Font = FONT
-        b.TextSize = 8
-        b.TextTruncate = Enum.TextTruncate.AtEnd
-        b.AutoButtonColor = false
-        b.Parent = r
-        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
-        b.MouseButton1Click:Connect(function()
-            idx = (idx % #options) + 1
-            local chosen = options[idx]
-            b.Text = chosen
-            cb(chosen)
-        end)
-        return {
-            Set = function(_, v)
-                for i, opt in ipairs(options) do
-                    if opt == v then idx = i; b.Text = opt; break end
-                end
-            end,
-            Get = function() return options[idx] end,
-        }
-    end
+        local function dropdownRow(text, options, default, cb)
+            local r = rowBase(text)
+            local idx = 1
+            for i, opt in ipairs(options) do
+                if opt == default then idx = i; break end
+            end
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(0.33, -6, 0.72, 0)
+            b.Position = UDim2.new(0.66, 0, 0.14, 0)
+            b.BackgroundColor3 = THEME.BTN
+            b.Text = (default and default ~= "") and default or "Select..."
+            b.TextColor3 = THEME.ACCENT
+            b.Font = FONT
+            b.TextSize = 8
+            b.TextTruncate = Enum.TextTruncate.AtEnd
+            b.AutoButtonColor = false
+            b.Parent = r
+            Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+            b.MouseButton1Click:Connect(function()
+                idx = (idx % #options) + 1
+                local chosen = options[idx]
+                b.Text = chosen
+                cb(chosen)
+            end)
+            return {
+                Set = function(_, v)
+                    for i, opt in ipairs(options) do
+                        if opt == v then idx = i; b.Text = opt; break end
+                    end
+                end,
+                Get = function() return options[idx] end,
+            }
+        end
 
-    labelRow("Misc — Player Stats")
-    tg.nonStun = toggleRow("Non Stun (Idle loop):", miscConfig.nonStun, function(s) applyNonStun(s) end)
-    for _, def in ipairs({
-        { "FirstSkillCD",     "FirstSkillCD:" },
-        { "HeavyPunchCD",     "HeavyPunchCD:" },
-        { "HeavyPunchDamage", "HeavyPunchDamage:" },
-        { "PunchCD",          "PunchCD:" },
-        { "PunchDamage",      "PunchDamage:" },
-        { "SecondSkillCD",    "SecondSkillCD:" },
-        { "Speed",            "Speed:" },
-    }) do
-        local statName = def[1]
-        textRow(def[2], miscConfig.stats[statName], function(txt)
-            onNumStatChanged(statName, txt)
+        labelRow("Misc — Player Stats")
+        tg.nonStun = toggleRow("Non Stun (Idle loop):", Misc.config.nonStun, function(s) Misc.applyNonStun(s) end)
+        for _, def in ipairs({
+            { "FirstSkillCD",     "FirstSkillCD:" },
+            { "HeavyPunchCD",     "HeavyPunchCD:" },
+            { "HeavyPunchDamage", "HeavyPunchDamage:" },
+            { "PunchCD",          "PunchCD:" },
+            { "PunchDamage",      "PunchDamage:" },
+            { "SecondSkillCD",    "SecondSkillCD:" },
+            { "Speed",            "Speed:" },
+        }) do
+            local statName = def[1]
+            textRow(def[2], Misc.config.stats[statName], function(txt)
+                Misc.onNumStatChanged(statName, txt)
+            end)
+        end
+        dropdownRow("StackValue:", Misc.TITAN_LIST, Misc.config.StackValue, function(v)
+            Misc.onTitanDropdownChanged("StackValue", v)
         end)
+        dropdownRow("TitanValue:", Misc.TITAN_LIST, Misc.config.TitanValue, function(v)
+            Misc.onTitanDropdownChanged("TitanValue", v)
+        end)
+        tg.autoApply = toggleRow("Auto Apply on Spawn:", Misc.config.autoApplyOnSpawn, function(s)
+            Misc.config.autoApplyOnSpawn = s == true
+            Misc.scheduleSave()
+        end)
+        buttonRow("Apply All Stats:", "Apply", function() Misc.applyAllStats(false) end)
+        buttonRow("Save Config:", "Save", function() Misc.saveConfig(false) end)
+        buttonRow("Reset Misc Config:", "Reset", Misc.resetConfig)
     end
-    dropdownRow("StackValue:", TITAN_LIST, miscConfig.StackValue, function(v)
-        onTitanDropdownChanged("StackValue", v)
-    end)
-    dropdownRow("TitanValue:", TITAN_LIST, miscConfig.TitanValue, function(v)
-        onTitanDropdownChanged("TitanValue", v)
-    end)
-    tg.autoApply = toggleRow("Auto Apply on Spawn:", miscConfig.autoApplyOnSpawn, function(s)
-        miscConfig.autoApplyOnSpawn = s == true
-        scheduleSave()
-    end)
-    buttonRow("Apply All Stats:", "Apply", function() applyAllMiscStats(false) end)
-    buttonRow("Save Config:", "Save", function() saveConfig(false) end)
-    buttonRow("Reset Misc Config:", "Reset", resetMiscConfig)
 
     local dragging, dStart, dPos = false, nil, nil
     bar.InputBegan:Connect(function(inp)
@@ -2553,7 +2757,7 @@ iconGrab.MouseButton1Click:Connect(function()
 end)
 iconFire.MouseButton1Click:Connect(function()
     if dragMoved then dragMoved = false; return end
-    task.spawn(fireNearest)
+    fireTarget()
 end)
 iconHeal.MouseButton1Click:Connect(function()
     if dragMoved then dragMoved = false; return end
@@ -2579,6 +2783,10 @@ iconCartGun.MouseButton1Click:Connect(function()
     if dragMoved then dragMoved = false; return end
     doCartGun()
 end)
+Ext.iconCrushed.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    Ext.doCrushed()
+end)
 
 task.spawn(function()
     while alive do
@@ -2598,8 +2806,7 @@ genv.__ARKHUB_TTSG_CLEANUP = function()
     alive = false
     dodgeEnabled = false
     dodgeLoopToken += 1
-    miscConfig.nonStun = false
-    nonStunToken += 1
+    Misc.stop()
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     clearEsp()
     pcall(stopCombo)
@@ -2611,11 +2818,11 @@ genv.__ARKHUB_TTSG_CLEANUP = function()
 end
 
 UI.status({ target = "none", dist = "--", reach = "--", speed = "600", state = "idle" })
-if configLoaded then
+if Misc.configLoaded then
     task.defer(function()
-        applyAllMiscStats(true)
-        if miscConfig.nonStun then startNonStunLoop() end
+        Misc.applyAllStats(true)
+        if Misc.config.nonStun then Misc.startNonStunLoop() end
     end)
 end
 
-UI.notify("Ark Hub", "Loaded (" .. backend .. ")" .. (configLoaded and " · Config restored" or "") .. ". Fire once - it measures the rock itself.")
+UI.notify("Ark Hub", "Loaded (" .. backend .. ")" .. (Misc.configLoaded and " · Config restored" or "") .. ". Fire once - it measures the rock itself.")
