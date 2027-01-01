@@ -58,7 +58,7 @@ local grabEnabled, fireEnabled, healEnabled = false, false, false
 local hardenEnabled, kickEnabled, comboEnabled = false, false, false
 local dodgeEnabled = false
 local cartGunEnabled = false
-local Ext = { crushedEnabled = false, lastCrushed = 0, SPEED = 600, G = Workspace.Gravity, PING_K = 2, ROCK_NAME = "Rock" }
+local Ext = { crushedEnabled = false, lastCrushed = 0, crossbowEnabled = false, lastCrossbow = 0, longSpikeEnabled = false, lastLongSpike = 0, SPEED = 600, G = Workspace.Gravity, PING_K = 2, ROCK_NAME = "Rock" }
 local lockIcons     = false
 local autoGrab      = true
 local directAim     = true     -- straight ray to target, zero sky lob
@@ -96,6 +96,8 @@ local keys = {
     combo = Enum.KeyCode.K,
     dodge = Enum.KeyCode.P,
     cartGun = Enum.KeyCode.G,
+    crossbow = Enum.KeyCode.U,
+    longSpike = Enum.KeyCode.Y,
 }
 local lastRebindAt = 0
 local lastGrab, lastFire, lastHeal = 0, 0, 0
@@ -184,7 +186,9 @@ local iconCombo = makeIcon("Combo", "👊 L\nCOMBO", 0.66, 68)
 local iconDodge = makeIcon("Dodge", "🌀\nDODGE", 0.78, 68)
 local iconCartGun = makeIcon("CartGun", "🔫\nCART", 0.54, 68)
 Ext.iconCrushed = makeIcon("CrushedRock", "💥\nCRUSH", 0.42, 68)
-Ext.allIcons = {iconGrab, iconFire, iconHeal, iconHarden, iconKick, iconCombo, iconDodge, iconCartGun, Ext.iconCrushed}
+Ext.iconCrossbow = makeIcon("Crossbow", "🏹\nCB", 0.30, 68)
+Ext.iconLongSpike = makeIcon("LongSpike", "⚡\nLS", 0.30, 136)
+Ext.allIcons = {iconGrab, iconFire, iconHeal, iconHarden, iconKick, iconCombo, iconDodge, iconCartGun, Ext.iconCrushed, Ext.iconCrossbow, Ext.iconLongSpike}
 
 local function viewport()
     local cam = Workspace.CurrentCamera
@@ -291,6 +295,69 @@ function Ext.sendCrushed()
         ["2"] = char,
         ["4"] = "ZekeY",
         n = 4,
+    })
+end
+
+function Ext.vec(x, y, z)
+    if type(vector) == "table" and type(vector.create) == "function" then
+        return vector.create(x, y, z)
+    end
+    return Vector3.new(x, y, z)
+end
+
+function Ext.gatherAnyPlayers()
+    local myChar = LocalPlayer.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHrp then return {} end
+    local myPos = myHrp.Position
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local c = p.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            local hrp = c and c:FindFirstChild("HumanoidRootPart")
+            if hum and hrp and hum.Health > 0 then
+                list[#list + 1] = {
+                    player = p, char = c, hum = hum, hrp = hrp,
+                    dist = (hrp.Position - myPos).Magnitude,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list
+end
+
+function Ext.nearestAnyPlayer()
+    local list = Ext.gatherAnyPlayers()
+    return list[1]
+end
+
+function Ext.sendCrossbow(targetPos)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    Ext.lastCrossbow = os.clock()
+    return send({
+        ["1"] = "CrossbowShot",
+        ["3"] = "WarhammerTitan",
+        ["2"] = char,
+        ["5"] = Ext.vec(targetPos.X, targetPos.Y, targetPos.Z),
+        ["4"] = "Ancient",
+        n = 7,
+    })
+end
+
+function Ext.sendLongSpike(points)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    Ext.lastLongSpike = os.clock()
+    return send({
+        ["1"] = "LongRangedGroundSpike",
+        ["3"] = "WarhammerTitan",
+        ["2"] = char,
+        ["4"] = "Ancient",
+        n = 6,
+        ["6"] = points,
     })
 end
 
@@ -1419,6 +1486,138 @@ function Ext.doCrushed()
     if Ext.sendCrushed() then flash(Ext.iconCrushed, THEME.ACCENT) end
 end
 
+-- Crossbow prediction. The remote only takes a target POSITION (["5"]), not
+-- a direction/speed pair like RockRelease, so the server presumably resolves
+-- its own bolt travel server-side -- the only lever here is picking a lead
+-- position instead of the enemy's current spot. Reuses the same getVel/
+-- predictPos machinery already built for rock-throw leading. Bolt speed is a
+-- guess (unverified against this game) since there's no captured bolt to
+-- measure, unlike the rock which gets measured live; tune Ext.BOLT_SPEED if
+-- shots consistently land behind or ahead of a moving target.
+Ext.BOLT_SPEED = 400 -- studs/s; guess, not measured -- tune this first if shots miss
+
+local function crossbowLeadPos(t)
+    local myChar = LocalPlayer.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHrp or not leadTarget then return t.hrp.Position end
+
+    local vel = getVel(t.player, t.hrp)
+    local dist = (t.hrp.Position - myHrp.Position).Magnitude
+    local lat = LocalPlayer:GetNetworkPing() * Ext.PING_K * (latencyScale or 1)
+    local tt = dist / math.max(Ext.BOLT_SPEED, 1) + lat
+
+    -- iterate once: leading moves the aim point, which changes distance,
+    -- which changes travel time -- two passes converges well enough for a
+    -- near-flat, fast-moving bolt
+    local pred = predictPos(t, vel, tt)
+    local dist2 = (pred - myHrp.Position).Magnitude
+    local tt2 = dist2 / math.max(Ext.BOLT_SPEED, 1) + lat
+    return predictPos(t, vel, tt2)
+end
+
+function Ext.doCrossbow()
+    if os.clock() - Ext.lastCrossbow < ACTION_CD then return end
+    local t = Ext.nearestAnyPlayer()
+    if not t then
+        note("Ark Hub", "No target found for Crossbow", true)
+        flash(Ext.iconCrossbow, THEME.RED)
+        return
+    end
+    local aimPos = crossbowLeadPos(t)
+    if Ext.sendCrossbow(aimPos) then
+        flash(Ext.iconCrossbow, THEME.ACCENT)
+    end
+end
+
+-- The remote's ["6"] field is not "one point per target" -- the captured
+-- example is 30 DISTINCT world points tracing a closed loop around a single
+-- impact area (center approx (-1887, 2, -167), radius ~140-190 studs, not a
+-- perfect circle). The old code put the SAME enemy position in all 30 slots
+-- whenever there was only one enemy (list[((i-1)%#list)+1] with #list == 1
+-- always picks index 1), so the server erupted 29 spikes stacked on the
+-- first -- that's the "only 1 spike fires" symptom. Fix: build a real ring
+-- of 30 distinct ground points around the target, matching the capture's shape.
+local LONG_SPIKE_POINTS = 30
+local LONG_SPIKE_RADIUS = 168        -- avg radius measured from the captured loop
+local LONG_SPIKE_WOBBLE = 22         -- +/- radius jitter so it isn't a perfect circle
+local LONG_SPIKE_Y_OFFSET = 2.08     -- matches the captured Y (ground-hugging spike)
+
+local function groundYAt(pos, fallbackY)
+    local origin = Vector3.new(pos.X, pos.Y + 50, pos.Z)
+    local hit = Workspace:Raycast(origin, Vector3.new(0, -300, 0))
+    if hit then return hit.Position.Y + LONG_SPIKE_Y_OFFSET end
+    return fallbackY + LONG_SPIKE_Y_OFFSET
+end
+
+local function buildSpikeRing(center)
+    local pts = {}
+    for i = 1, LONG_SPIKE_POINTS do
+        local a = (i - 1) / LONG_SPIKE_POINTS * math.pi * 2
+        -- deterministic wobble (not random) so the ring shape is repeatable
+        local r = LONG_SPIKE_RADIUS + math.sin(a * 3) * LONG_SPIKE_WOBBLE
+        local x = center.X + math.cos(a) * r
+        local z = center.Z + math.sin(a) * r
+        local y = groundYAt(Vector3.new(x, center.Y, z), center.Y)
+        pts[i] = Ext.vec(x, y, z)
+    end
+    return pts
+end
+
+-- Direct mode: 30 points in a straight ground line from caster to the
+-- enemy, running a bit past them so the eruption reads as "charging through"
+-- rather than stopping dead at their feet. Same distinct-point requirement
+-- as the ring -- still 30 separate spots, just on a line instead of a loop.
+local LONG_SPIKE_OVERSHOOT = 20 -- studs past the target the line continues
+
+local function buildSpikeLine(origin, target)
+    local flat = Vector3.new(target.X - origin.X, 0, target.Z - origin.Z)
+    local dist = flat.Magnitude
+    local dir = (dist > 0.01) and (flat / dist) or Vector3.new(0, 0, -1)
+    local totalLen = dist + LONG_SPIKE_OVERSHOOT
+
+    local pts = {}
+    for i = 1, LONG_SPIKE_POINTS do
+        -- skip the very first slot at the caster's own feet; spread the rest
+        -- evenly from just past origin out to the overshoot point
+        local alpha = i / LONG_SPIKE_POINTS
+        local x = origin.X + dir.X * (totalLen * alpha)
+        local z = origin.Z + dir.Z * (totalLen * alpha)
+        local y = groundYAt(Vector3.new(x, target.Y, z), target.Y)
+        pts[i] = Ext.vec(x, y, z)
+    end
+    return pts
+end
+
+Ext.longSpikeMode = "ring" -- "ring" = around enemy (jail), "direct" = path to enemy
+
+function Ext.setLongSpikeMode(mode)
+    Ext.longSpikeMode = (mode == "direct") and "direct" or "ring"
+end
+
+function Ext.doLongSpike()
+    if os.clock() - Ext.lastLongSpike < ACTION_CD then return end
+    local t = Ext.nearestAnyPlayer()
+    if not t then
+        note("Ark Hub", "No enemies found for LongSpike", true)
+        flash(Ext.iconLongSpike, THEME.RED)
+        return
+    end
+
+    local pts
+    if Ext.longSpikeMode == "direct" then
+        local myChar = LocalPlayer.Character
+        local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        if not myHrp then return end
+        pts = buildSpikeLine(myHrp.Position, t.hrp.Position)
+    else
+        pts = buildSpikeRing(t.hrp.Position)
+    end
+
+    if Ext.sendLongSpike(pts) then
+        flash(Ext.iconLongSpike, THEME.ACCENT)
+    end
+end
+
 local function doHeal()
     if os.clock() - lastHeal < ACTION_CD then return end
     if sendHeal() then flash(iconHeal, THEME.GREEN) end
@@ -1579,6 +1778,8 @@ track(UserInputService.InputBegan:Connect(function(inp, gpe)
     elseif k == keys.kick and kickEnabled then doKick()
     elseif k == keys.combo and comboEnabled then task.spawn(doCombo)
     elseif k == keys.cartGun and cartGunEnabled then doCartGun()
+    elseif k == keys.crossbow and Ext.crossbowEnabled then Ext.doCrossbow()
+    elseif k == keys.longSpike and Ext.longSpikeEnabled then Ext.doLongSpike()
     elseif k == keys.dodge then
         if T then T.dodge:Set(not T.dodge:Get()) end
     end
@@ -1608,6 +1809,8 @@ local function applyDodge(s)
 end
 local function applyCartGun(s) cartGunEnabled = s; iconCartGun.Visible = s; if Ext.saveIcon then Ext.saveIcon(iconCartGun) end end
 function Ext.applyCrushed(s) Ext.crushedEnabled = s; Ext.iconCrushed.Visible = s; if Ext.saveIcon then Ext.saveIcon(Ext.iconCrushed) end end
+function Ext.applyCrossbow(s) Ext.crossbowEnabled = s; Ext.iconCrossbow.Visible = s; if Ext.saveIcon then Ext.saveIcon(Ext.iconCrossbow) end end
+function Ext.applyLongSpike(s) Ext.longSpikeEnabled = s; Ext.iconLongSpike.Visible = s; if Ext.saveIcon then Ext.saveIcon(Ext.iconLongSpike) end end
 local function applyTraj(s)
     trajLine = s
     if not s then hideTraj() end
@@ -1760,6 +1963,8 @@ do
         Dodge = applyDodge,
         CartGun = applyCartGun,
         CrushedRock = Ext.applyCrushed,
+        Crossbow = Ext.applyCrossbow,
+        LongSpike = Ext.applyLongSpike,
     }
     if Misc.configLoaded and type(Misc.config.icons) == "table" then
         local vp = viewport()
@@ -2097,6 +2302,24 @@ local function BuildVantix(VantixUI)
     ct:AddSeparator()
     ct:AddLabel("Keybinds", "keyboard")
     kh.cartGun = ct:AddKeybind({ Title = "CartGun key", Default = keys.cartGun })
+
+    local okW, tw = pcall(function() return Window:AddTab("Warhammer", "hammer") end)
+    local wt = (okW and tw) or tab
+    wt:AddLabel("Warhammer Titan — Ancient", "info")
+    tg.crossbow = wt:AddToggle({ Title = "Crossbow",
+        Subtitle = "CB icon + key fires CrossbowShot at nearest player (ignores team)",
+        Icon = "crosshair", Default = Ext.crossbowEnabled, Callback = Ext.applyCrossbow })
+    tg.longSpike = wt:AddToggle({ Title = "LongSpike",
+        Subtitle = "LS icon + key fires LongRangedGroundSpike at nearest enemies (ignores team)",
+        Icon = "zap", Default = Ext.longSpikeEnabled, Callback = Ext.applyLongSpike })
+    tg.longSpikeDirect = wt:AddToggle({ Title = "LongSpike: Direct Mode",
+        Subtitle = "Off = ring around enemy (jail). On = straight path from you to enemy",
+        Icon = "move", Default = false,
+        Callback = function(s) Ext.setLongSpikeMode(s and "direct" or "ring") end })
+    wt:AddSeparator()
+    wt:AddLabel("Keybinds", "keyboard")
+    kh.crossbow = wt:AddKeybind({ Title = "Crossbow key", Default = keys.crossbow })
+    kh.longSpike = wt:AddKeybind({ Title = "LongSpike key", Default = keys.longSpike })
 
     -- Misc tab (player model stats + auto-save config)
     do
@@ -2512,6 +2735,13 @@ local function BuildFallback()
     labelRow("Cart Titan — PieckF")
     tg.cartGun = toggleRow(string.format("CartGun (x%d burst):", CART_BURST_COUNT), cartGunEnabled, applyCartGun)
     kh.cartGun = keyRow("CartGun key:", "cartGun")
+    labelRow("Warhammer Titan — Ancient")
+    tg.crossbow = toggleRow("Crossbow (CB):", Ext.crossbowEnabled, Ext.applyCrossbow)
+    tg.longSpike = toggleRow("LongSpike (LS):", Ext.longSpikeEnabled, Ext.applyLongSpike)
+    tg.longSpikeDirect = toggleRow("LongSpike Direct Mode (off=ring, on=path):", false,
+        function(s) Ext.setLongSpikeMode(s and "direct" or "ring") end)
+    kh.crossbow = keyRow("Crossbow key:", "crossbow")
+    kh.longSpike = keyRow("LongSpike key:", "longSpike")
     labelRow("Ballistics")
     tg.directAim = toggleRow("Direct Aim (No Sky Lob):", true, function(s) directAim = s end)
     tg.aimGround = toggleRow("Aim At Ground:", true, function(s) aimGround = s end)
@@ -2786,6 +3016,14 @@ end)
 Ext.iconCrushed.MouseButton1Click:Connect(function()
     if dragMoved then dragMoved = false; return end
     Ext.doCrushed()
+end)
+Ext.iconCrossbow.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    Ext.doCrossbow()
+end)
+Ext.iconLongSpike.MouseButton1Click:Connect(function()
+    if dragMoved then dragMoved = false; return end
+    Ext.doLongSpike()
 end)
 
 task.spawn(function()
